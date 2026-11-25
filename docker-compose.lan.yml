@@ -19,7 +19,6 @@ services:
     container_name: honeypot-web-lan
     depends_on:
       - postgres
-    privileged: true
     cap_add:
       - NET_ADMIN
     environment:
@@ -69,7 +68,6 @@ services:
     container_name: honeypot-decoys-lan
     depends_on:
       - postgres
-    privileged: true
     cap_add:
       - NET_ADMIN
     environment:

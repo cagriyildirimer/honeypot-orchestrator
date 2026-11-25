@@ -19,7 +19,6 @@ services:
     container_name: honeypot-web
     depends_on:
       - postgres
-    privileged: true
     cap_add:
       - NET_ADMIN
     ports:
