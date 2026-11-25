@@ -40,9 +40,12 @@ func NewEventLogger(db *database.DB, queueSize int, sf SiemForwarder) *EventLogg
 func (el *EventLogger) Log(evt map[string]interface{}) {
 	service, _ := evt["service"].(string)
 	eventType, _ := evt["event_type"].(string)
+	service = sanitizeText(service)
+	eventType = sanitizeText(eventType)
 
 	var srcIP *string
 	if val, ok := evt["src_ip"].(string); ok && val != "" {
+		val = sanitizeText(val)
 		srcIP = &val
 	}
 
@@ -56,13 +59,14 @@ func (el *EventLogger) Log(evt map[string]interface{}) {
 
 	var summary *string
 	if val, ok := evt["summary"].(string); ok && val != "" {
+		val = sanitizeText(val)
 		summary = &val
 	}
 
 	detailsMap := make(map[string]interface{})
 	for k, v := range evt {
 		if k != "service" && k != "event_type" && k != "src_ip" && k != "src_port" && k != "summary" && k != "timestamp" {
-			detailsMap[k] = v
+			detailsMap[sanitizeText(k)] = sanitizeValue(v)
 		}
 	}
 
@@ -92,7 +96,8 @@ func (el *EventLogger) Log(evt map[string]interface{}) {
 	if summary != nil {
 		sumStr = *summary
 	}
-	log.Printf("[EVENT] service=%s event_type=%s src_ip=%s %s\n", service, eventType, ipStr, sumStr)
+	// %q escapes control characters so attacker data cannot inject terminal escape sequences.
+	log.Printf("[EVENT] service=%q event_type=%q src_ip=%q summary=%q\n", service, eventType, ipStr, sumStr)
 
 	select {
 	case el.queue <- dbEvt:
@@ -113,10 +118,7 @@ func (el *EventLogger) run() {
 		if len(batch) == 0 {
 			return
 		}
-		flushCtx := context.Background()
-		if err := el.db.InsertEventsBatch(flushCtx, batch); err != nil {
-			log.Println("Error inserting batch events into DB:", err)
-		}
+		el.writeBatch(batch)
 		batch = batch[:0]
 	}
 
@@ -138,6 +140,9 @@ func (el *EventLogger) run() {
 				select {
 				case evt := <-el.queue:
 					batch = append(batch, evt)
+					if el.forwarder != nil {
+						el.forwarder.Forward(evt)
+					}
 				default:
 					flush()
 					return
@@ -145,6 +150,43 @@ func (el *EventLogger) run() {
 			}
 		}
 	}
+}
+
+// eventInserter is the subset of the database used by the logger (allows testing).
+type eventInserter interface {
+	InsertEventsBatch(ctx context.Context, events []*database.Event) error
+	InsertEvent(ctx context.Context, evt *database.Event) error
+}
+
+const dbWriteTimeout = 10 * time.Second
+
+// writeBatch inserts a batch with COPY. If the batch is rejected, events are
+// retried one by one so that a single bad row cannot discard the whole batch.
+func (el *EventLogger) writeBatch(batch []*database.Event) {
+	writeBatchWithFallback(el.db, batch)
+}
+
+func writeBatchWithFallback(db eventInserter, batch []*database.Event) (written, dropped int) {
+	ctx, cancel := context.WithTimeout(context.Background(), dbWriteTimeout)
+	err := db.InsertEventsBatch(ctx, batch)
+	cancel()
+	if err == nil {
+		return len(batch), 0
+	}
+	log.Printf("Batch insert of %d events failed (%v); retrying individually\n", len(batch), err)
+
+	for _, evt := range batch {
+		ctx, cancel := context.WithTimeout(context.Background(), dbWriteTimeout)
+		err := db.InsertEvent(ctx, evt)
+		cancel()
+		if err != nil {
+			dropped++
+			log.Printf("Dropping event service=%q event_type=%q: %v\n", evt.Service, evt.EventType, err)
+			continue
+		}
+		written++
+	}
+	return written, dropped
 }
 
 func (el *EventLogger) Close() {
