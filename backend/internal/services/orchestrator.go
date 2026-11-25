@@ -25,7 +25,6 @@ type Orchestrator struct {
 	logger        *logger.EventLogger
 	defense       *defense.DefenseSystem
 	services      map[string]HoneypotService
-	mangler       system.PacketMangler
 	activeProfile string
 	overrides     map[string]bool
 	mu            sync.Mutex
@@ -53,7 +52,6 @@ func NewOrchestrator(
 		logger:        el,
 		defense:       ds,
 		services:      make(map[string]HoneypotService),
-		mangler:       system.NewPacketMangler(1),
 		activeProfile: cfg.Profile,
 		overrides:     make(map[string]bool),
 		startedAt:     time.Now(),
@@ -91,8 +89,6 @@ func (o *Orchestrator) Start(ctx context.Context) error {
 		log.Println("[ORCHESTRATOR] Running in Web-only mode. Decoy services disabled.")
 		return nil
 	}
-
-	o.mangler.Start()
 
 	// Initial load state from DB or set default config state
 	initialState, err := o.getDBState(o.ctx)
@@ -132,7 +128,6 @@ func (o *Orchestrator) Stop() error {
 		return nil
 	}
 
-	o.mangler.Stop()
 	system.CleanupFirewall()
 
 	// Stop all running services
@@ -321,7 +316,6 @@ func (o *Orchestrator) applyState(ctx context.Context, profileName string, overr
 	}
 
 	system.ApplyProfileNetworkSettings(profileName, o.logger, activePorts, o.config.Web.Port, o.config.Web.Enabled)
-	o.mangler.SetProfile(profileName)
 
 	// Log orchestrator profile change
 	o.logger.Log(map[string]interface{}{

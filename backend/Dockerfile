@@ -1,9 +1,6 @@
 # Build stage
 FROM golang:1.25-alpine AS builder
 
-# Install iptables, headers and build essentials
-RUN apk add --no-cache git build-base libpcap-dev libnetfilter_queue-dev
-
 WORKDIR /app
 
 # Copy dependency manifests
@@ -13,14 +10,14 @@ RUN go mod download
 # Copy source code
 COPY . .
 
-# Build daemon executable
-RUN CGO_ENABLED=1 GOOS=linux go build -o /app/honeypot-daemon cmd/honeypot-daemon/main.go
+# Build a static daemon executable (pure Go, no cgo dependencies)
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /app/honeypot-daemon ./cmd/honeypot-daemon
 
 # Final runtime stage
 FROM alpine:3.19
 
-# Install iptables, packet capture and netfilter-queue dependencies
-RUN apk add --no-cache iptables libpcap libnetfilter_queue
+# iptables is needed for the decoy firewall and fingerprint (mangle) rules
+RUN apk add --no-cache iptables
 
 WORKDIR /app
 

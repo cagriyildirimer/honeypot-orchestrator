@@ -54,14 +54,15 @@ func SetupFirewall(activePorts []PortProto, webPort *int) {
 	runCommand("iptables", "-A", "HONEYPOT_INPUT", "-p", "icmp", "-j", "DROP")
 }
 
-func ApplyNFQueueRules(profileName string) {
-	runCommand("iptables", "-D", "OUTPUT", "-p", "tcp", "--tcp-flags", "SYN,ACK", "SYN,ACK", "-j", "NFQUEUE", "--queue-num", "1")
-
-	if profileName == "windows_server" {
-		runCommand("iptables", "-I", "OUTPUT", "1", "-p", "tcp", "--tcp-flags", "SYN,ACK", "SYN,ACK", "-j", "NFQUEUE", "--queue-num", "1")
-		log.Println("NFQUEUE rules applied for windows_server profile.")
-	} else {
-		log.Println("NFQUEUE rules removed for non-windows profile.")
+// removeLegacyNFQueueRule deletes the SYN-ACK NFQUEUE rule installed by
+// earlier versions. That rule sent every outgoing SYN-ACK to a userspace queue
+// whose consumer accepted packets unmodified; without --queue-bypass, any
+// failure of the consumer dropped all TCP handshakes (decoys and panel alike).
+func removeLegacyNFQueueRule() {
+	for i := 0; i < 16; i++ {
+		if err := runCommand("iptables", "-D", "OUTPUT", "-p", "tcp", "--tcp-flags", "SYN,ACK", "SYN,ACK", "-j", "NFQUEUE", "--queue-num", "1"); err != nil {
+			return
+		}
 	}
 }
 
@@ -222,7 +223,7 @@ func ApplyProfileNetworkSettings(
 		wPort = &webPort
 	}
 	SetupFirewall(activePorts, wPort)
-	ApplyNFQueueRules(profileName)
+	removeLegacyNFQueueRule()
 }
 
 func ApplyFirewallRule(ipOrMac string) {

@@ -26,9 +26,9 @@ Profil değişimi panelden tek tuşla atomik olarak yapılır. Bir servis başla
 ## 🕸️ Ağ Ayarları ve Kimlik Taklidi (Network Tuning)
 
 Orkestratör, uygulanan profile göre konteynerin ağ ad alanında (network namespace) çekirdek parametrelerini değiştirerek TCP/IP parmak izi (fingerprint) taklidi gerçekleştirir:
-- **Windows Emülasyonu**: Varsayılan TTL değeri `128` yapılır, TCP zaman damgaları kapatılır, SACK ve Windows tarzı TCP tampon boyutları ayarlanarak Nmap gibi gelişmiş tarayıcıların "OS Detection" yetenekleri yanıltılır.
+- **Windows Emülasyonu**: `iptables -t mangle` (`HONEYPOT_FP` zinciri) ile giden paketlerde TTL `128` yapılır, TCP timestamp seçeneği ve ECN kaldırılır. Bu yalnızca `NET_ADMIN` yetkisi gerektirir; konteyner `privileged` çalışmaz. Konteyner privileged çalıştırılırsa ek olarak sysctl ayarları (tampon boyutları, DSACK vb.) da uygulanır.
 - **Dinamik Güvenlik Duvarı (iptables)**: Sadece açık olması gereken honeypot portlarına izin verilir. Diğer tüm bağlantılar ve ICMP/Ping provaları sessizce DROP edilerek açık olmayan portlar hakkında saldırgana bilgi verilmez.
-- **Deep OS Fake (NFQUEUE)**: TCP Seçenek sıralaması (TCP Options) ve IP ID üretimi, arka plandaki `packet_mangler` servisi ile paket bazında modifiye edilerek Linux çekirdeğinin statik yapısı tamamen maskelenir.
+- **Sınırlama**: TCP seçenek sıralaması ve IP ID davranışı Linux çekirdeğinin varsayılanı olarak kalır; gelişmiş OS tespiti (ör. `nmap -O`) sistemi yine Linux olarak tanıyabilir.
 
 ## 🚨 Güvenlik & Otomatik Engelleme (Defense)
 
