@@ -102,3 +102,23 @@ func TestRunDownloadCommandNeverEchoesRealContent(t *testing.T) {
 		t.Fatalf("unexpected response %q", resp)
 	}
 }
+
+func TestValidateActiveModeTarget(t *testing.T) {
+	if addr, ok := validateActiveModeTarget("203.0.113.5", 203, 0, 113, 5, 200, 10); !ok || addr != "203.0.113.5:51210" {
+		t.Fatalf("own address should be allowed, got %q %v", addr, ok)
+	}
+	if _, ok := validateActiveModeTarget("::ffff:203.0.113.5", 203, 0, 113, 5, 200, 10); !ok {
+		t.Fatal("IPv4-mapped client address should match")
+	}
+	bad := [][6]int{
+		{172, 17, 0, 2, 21, 56},   // internal host (postgres-style bounce)
+		{8, 8, 8, 8, 200, 10},     // third party
+		{203, 0, 113, 5, 0, 22},   // privileged port
+		{203, 0, 113, 5, 300, 10}, // out of range octet
+	}
+	for _, b := range bad {
+		if _, ok := validateActiveModeTarget("203.0.113.5", b[0], b[1], b[2], b[3], b[4], b[5]); ok {
+			t.Errorf("PORT %v should be rejected", b)
+		}
+	}
+}

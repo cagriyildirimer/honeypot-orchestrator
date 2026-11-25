@@ -7,7 +7,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net"
-	"os"
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
@@ -268,9 +268,19 @@ func (f *FTPHoneypot) handleClient(ctx context.Context, conn net.Conn) error {
 				_, _ = conn.Write([]byte("501 Syntax error in parameters.\r\n"))
 				continue
 			}
-			ip := fmt.Sprintf("%d.%d.%d.%d", h1, h2, h3, h4)
-			port := p1*256 + p2
-			activeAddr = fmt.Sprintf("%s:%d", ip, port)
+			addr, ok := validateActiveModeTarget(srcIP, h1, h2, h3, h4, p1, p2)
+			if !ok {
+				// Prevent FTP bounce: only the client's own address and an unprivileged port are allowed.
+				f.baseService.LogEvent("ftp_bounce_attempt", map[string]interface{}{
+					"src_ip":   srcIP,
+					"src_port": srcPort,
+					"argument": argument,
+					"summary":  fmt.Sprintf("FTP PORT bounce attempt from %s to %s", srcIP, argument),
+				})
+				_, _ = conn.Write([]byte("500 Illegal PORT command.\r\n"))
+				continue
+			}
+			activeAddr = addr
 
 			if dataListener != nil {
 				dataListener.Close()
@@ -408,7 +418,7 @@ func (f *FTPHoneypot) handleClient(ctx context.Context, conn net.Conn) error {
 				if n > 0 {
 					fileBytes = append(fileBytes, buf[:n]...)
 				}
-				if err != nil {
+				if err != nil || len(fileBytes) >= payloadMaxBytes {
 					break
 				}
 			}
@@ -422,12 +432,7 @@ func (f *FTPHoneypot) handleClient(ctx context.Context, conn net.Conn) error {
 
 			_, _ = conn.Write([]byte("226 Transfer complete.\r\n"))
 
-			captureDir := "/app/logs/captured_malware"
-			_ = os.MkdirAll(captureDir, 0755)
-			timestamp := time.Now().Format("20060102_150405")
-			safeIP := strings.ReplaceAll(srcIP, ":", "_")
-			filePath := fmt.Sprintf("%s/%s_%s_%s", captureDir, timestamp, safeIP, argument)
-			_ = os.WriteFile(filePath, fileBytes, 0644)
+			storedPath := storeCapturedPayload(srcIP, argument, fileBytes)
 
 			malwareType, scanDetails := services.AnalyzePayload(argument, fileBytes)
 
@@ -445,6 +450,8 @@ func (f *FTPHoneypot) handleClient(ctx context.Context, conn net.Conn) error {
 				"sha256":       sha256Sum,
 				"malware_type": malwareType,
 				"details":      scanDetails,
+				"stored_path":  storedPath,
+				"truncated":    len(fileBytes) >= payloadMaxBytes,
 				"summary":      fmt.Sprintf("Malware payload '%s' uploaded via FTP from %s. Type: %s", argument, srcIP, malwareType),
 			})
 		} else {
@@ -465,4 +472,26 @@ func init() {
 
 func (s *FTPHoneypot) PortNameHost() string {
 	return s.baseService.PortNameHost()
+}
+
+// validateActiveModeTarget checks an FTP PORT target. To prevent FTP bounce
+// attacks (scanning/connecting to third-party or internal hosts through the
+// decoy), the address must equal the control-connection client and the port
+// must be unprivileged.
+func validateActiveModeTarget(clientIP string, h1, h2, h3, h4, p1, p2 int) (string, bool) {
+	for _, v := range []int{h1, h2, h3, h4, p1, p2} {
+		if v < 0 || v > 255 {
+			return "", false
+		}
+	}
+	port := p1*256 + p2
+	if port < 1024 {
+		return "", false
+	}
+	target := netip.AddrFrom4([4]byte{byte(h1), byte(h2), byte(h3), byte(h4)})
+	client, err := netip.ParseAddr(clientIP)
+	if err != nil || client.Unmap() != target {
+		return "", false
+	}
+	return netip.AddrPortFrom(target, uint16(port)).String(), true
 }
