@@ -3,14 +3,8 @@ package tcp
 import (
 	"bufio"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
-	"io"
 	"net"
-	"net/http"
-	"net/url"
-	"os"
 	"strings"
 	"sync"
 	"time"
@@ -339,81 +333,10 @@ func (t *TelnetHoneypot) executeMockCommand(conn net.Conn, baseCmd, arg, usernam
 			}
 			return GetMockFileContent(arg)
 		case "wget", "curl":
-			if arg == "" {
-				if baseCmd == "wget" {
-					return "wget: missing URL\r\n"
-				}
-				return "curl: no URL specified\r\n"
-			}
-			rawURL := arg
-			if baseCmd == "curl" {
-				parts := strings.Fields(arg)
-				for _, p := range parts {
-					if !strings.HasPrefix(p, "-") {
-						rawURL = p
-						break
-					}
-				}
-			}
-			rawURL = strings.Trim(rawURL, `"'`)
-
-			filename := "index.html"
-			u, err := url.Parse(rawURL)
-			if err == nil {
-				pathParts := strings.Split(u.Path, "/")
-				if len(pathParts) > 0 && pathParts[len(pathParts)-1] != "" {
-					filename = pathParts[len(pathParts)-1]
-				}
-			}
-
-			_, _ = conn.Write([]byte(fmt.Sprintf("Connecting to %s... connected.\r\n", rawURL)))
-			time.Sleep(400 * time.Millisecond)
-			_, _ = conn.Write([]byte("HTTP request sent, awaiting response... 200 OK\r\n"))
-			time.Sleep(400 * time.Millisecond)
-
-			var fileBytes []byte
-			client := &http.Client{Timeout: 3 * time.Second}
-			resp, err := client.Get(rawURL)
-			if err == nil && resp.StatusCode == http.StatusOK {
-				fileBytes, _ = io.ReadAll(io.LimitReader(resp.Body, 20*1024*1024))
-				resp.Body.Close()
-			}
-			if len(fileBytes) == 0 {
-				fileBytes = []byte("#!/bin/bash\n# Simulated payload downloaded by honeypot attacker\necho \"Executing malware...\"\n")
-			}
-
-			captureDir := "/app/logs/captured_malware"
-			_ = os.MkdirAll(captureDir, 0755)
-			timestamp := time.Now().Format("20060102_150405")
-			safeIP := strings.ReplaceAll(srcIP, ":", "_")
-			filePath := fmt.Sprintf("%s/%s_%s_%s", captureDir, timestamp, safeIP, filename)
-			_ = os.WriteFile(filePath, fileBytes, 0644)
-
-			malwareType, scanDetails := services.AnalyzePayload(filename, fileBytes)
-
-			hasher := sha256.New()
-			hasher.Write(fileBytes)
-			sha256Sum := hex.EncodeToString(hasher.Sum(nil))
-
-			t.baseService.LogEvent("captured_payload", map[string]interface{}{
-				"src_ip":       srcIP,
-				"src_port":     srcPort,
-				"profile":      t.profile.Name,
-				"username":     username,
-				"filename":     filename,
-				"file_size":    len(fileBytes),
-				"sha256":       sha256Sum,
-				"malware_type": malwareType,
-				"details":      scanDetails,
-				"download_url": rawURL,
-				"summary":      fmt.Sprintf("Malware payload '%s' captured from %s. Type: %s", filename, srcIP, malwareType),
-			})
-
-			t.addVirtualFile(srcIP, filename, fileBytes)
-
-			_, _ = conn.Write([]byte(fmt.Sprintf("Length: %d (application/octet-stream)\r\nSaving to: '%s'\r\n\r\n", len(fileBytes), filename)))
-			time.Sleep(400 * time.Millisecond)
-			return fmt.Sprintf("100%%[======================================>] %d  --.-KB/s   in 0.1s\r\n", len(fileBytes))
+			return runDownloadCommand(conn, baseCmd, arg, srcIP,
+				map[string]interface{}{"src_ip": srcIP, "src_port": srcPort, "profile": t.profile.Name, "username": username},
+				t.baseService.LogEvent,
+				func(name string, content []byte) { t.addVirtualFile(srcIP, name, content) })
 		case "ifconfig", "ip":
 			return "eth0: flags=4163<UP,BROADCAST,RUNNING,MULTICAST>  mtu 1500\r\n        inet 192.168.1.240  netmask 255.255.255.0  broadcast 192.168.1.255\r\n        ether 00:15:5d:00:1a:2b  txqueuelen 1000  (Ethernet)\r\n"
 		case "uname":
