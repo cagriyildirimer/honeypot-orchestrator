@@ -41,10 +41,16 @@ docker compose -f "$COMPOSE_FILE" up -d --no-deps
 
 echo "[5/5] 🏥 Performing health check..."
 sleep 3
-if curl -s http://localhost:8000/healthz | grep -q "ok" || curl -s http://localhost:8082/healthz | grep -q "ok"; then
+WEB_CONTAINER="honeypot-web"
+if [ "$COMPOSE_FILE" = "docker-compose.lan.yml" ]; then
+    WEB_CONTAINER="honeypot-web-lan"
+fi
+# The Web API port is not published to the host, so probe it from inside the container.
+if docker exec "$WEB_CONTAINER" wget -qO- http://127.0.0.1:8000/healthz 2>/dev/null | grep -q '"ok":true'; then
     echo "✅ Update completed successfully! Honeypot is active."
 else
-    echo "✅ Update completed. Containers are running."
+    echo "❌ Health check failed for $WEB_CONTAINER. Check: docker logs $WEB_CONTAINER"
+    exit 1
 fi
 
 echo "=========================================="

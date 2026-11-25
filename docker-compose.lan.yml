@@ -2,8 +2,8 @@ services:
   postgres:
     image: postgres:15-alpine
     container_name: honeypot-postgres
-    ports:
-      - "5432:5432"
+    # Not published to the host. For local debugging use:
+    #   docker exec -it honeypot-postgres psql -U honeypot
     environment:
       POSTGRES_USER: honeypot
       POSTGRES_PASSWORD: honeypot_password

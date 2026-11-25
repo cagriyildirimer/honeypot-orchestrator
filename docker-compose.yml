@@ -2,8 +2,8 @@ services:
   postgres:
     image: postgres:15-alpine
     container_name: honeypot-postgres
-    ports:
-      - "5432:5432"
+    # Not published to the host. For local debugging use:
+    #   docker exec -it honeypot-postgres psql -U honeypot
     environment:
       POSTGRES_USER: honeypot
       POSTGRES_PASSWORD: honeypot_password
@@ -23,8 +23,8 @@ services:
     cap_add:
       - NET_ADMIN
     ports:
-      # Web API Port (internally mapping web port to 8000)
-      - "8082:8000"
+      # The Web API (8000) is intentionally not published: it is reached only
+      # through the frontend nginx, which sets a trusted X-Real-IP header.
       # Windows/Linux TCP Decoy Ports
       - "8080:8080" # HTTP Linux
       - "80:80"     # HTTP Windows
