@@ -125,8 +125,10 @@ func (s *Server) StartServer(ctx context.Context) error {
 	s.alertStreamer.Start(ctx)
 	r := chi.NewRouter()
 
+	// NOTE: middleware.RealIP is intentionally not used: it rewrites RemoteAddr from
+	// client-controlled headers. Client IPs are resolved by getClientIP, which only
+	// honours X-Real-IP from trusted proxies.
 	r.Use(middleware.RequestID)
-	r.Use(middleware.RealIP)
 	r.Use(middleware.Logger)
 	r.Use(middleware.Recoverer)
 
@@ -148,7 +150,6 @@ func (s *Server) StartServer(ctx context.Context) error {
 		r.Use(s.SessionMiddleware)
 		r.Use(s.CSRFMiddleware)
 
-		r.Post("/api/test/inject-event", s.HandleInjectEvent)
 		r.Get("/api/session", s.HandleSession)
 		r.Get("/api/status", s.HandleStatus)
 		r.Get("/api/overview", s.HandleOverview)
@@ -205,16 +206,20 @@ func (s *Server) StartServer(ctx context.Context) error {
 		if err := s.db.CleanupExpiredSessions(ctx); err != nil {
 			log.Println("Error cleaning up expired sessions on startup:", err)
 		}
-		ticker := time.NewTicker(1 * time.Hour)
-		defer ticker.Stop()
+		sessionTicker := time.NewTicker(1 * time.Hour)
+		defer sessionTicker.Stop()
+		attemptsTicker := time.NewTicker(5 * time.Minute)
+		defer attemptsTicker.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case <-ticker.C:
+			case <-sessionTicker.C:
 				if err := s.db.CleanupExpiredSessions(ctx); err != nil {
 					log.Println("Error cleaning up expired sessions:", err)
 				}
+			case <-attemptsTicker.C:
+				s.pruneLoginAttempts(time.Now())
 			}
 		}
 	}()
