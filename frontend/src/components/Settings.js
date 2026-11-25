@@ -214,7 +214,7 @@ export function BlacklistPage(props) {
   const [activeEntry, setActiveEntry] = useState(null);
   const [form, setForm] = useState({ ip: "", description: "" });
   const [submitting, setSubmitting] = useState(false);
-  const [autoBlacklist, setAutoBlacklist] = useState(true);
+  const [autoBlacklist, setAutoBlacklist] = useState(false);
 
   async function loadBlacklist() {
     const next = await window.requestJson("/api/blacklist");
@@ -392,7 +392,7 @@ export function BlacklistPage(props) {
           "div",
           null,
           h("h2", { style: { margin: 0, fontSize: "16px" } }, "Automated Ban Settings"),
-          h("p", { style: { margin: "4px 0 0 0", fontSize: "13px", color: "var(--muted)" } }, "Enable or disable automatic banning of IP addresses that exceed activity limits.")
+          h("p", { style: { margin: "4px 0 0 0", fontSize: "13px", color: "var(--muted)" } }, "Off by default. When enabled, a source that makes too many login/credential attempts is banned temporarily (24h by default). Scans and post-login activity never trigger a ban.")
         ),
         h(
           "label",
@@ -420,7 +420,7 @@ export function BlacklistPage(props) {
           h(
             "thead",
             null,
-            h("tr", null, h("th", null, "IP / MAC Address"), h("th", null, "Description"), h("th", null, "Blocked Time"), h("th", { className: "table-actions-head" }, "Actions"))
+            h("tr", null, h("th", null, "IP / MAC Address"), h("th", null, "Description"), h("th", null, "Blocked Time"), h("th", null, "Expires"), h("th", { className: "table-actions-head" }, "Actions"))
           ),
           h(
             "tbody",
@@ -433,6 +433,7 @@ export function BlacklistPage(props) {
                     h("td", null, h("span", { className: "table-strong" }, window.text(entry.ip))),
                     h("td", null, window.text(entry.description)),
                     h("td", null, window.text(entry.timestamp)),
+                    h("td", null, entry.expires_at ? window.text(entry.expires_at) : "Never"),
                     h(
                       "td",
                       { className: "table-actions-cell" },
@@ -443,7 +444,7 @@ export function BlacklistPage(props) {
                     )
                   )
                 )
-              : h("tr", null, h("td", { colSpan: 4, className: "empty-row" }, "No blacklisted targets found."))
+              : h("tr", null, h("td", { colSpan: 5, className: "empty-row" }, "No blacklisted targets found."))
           )
         )
       ),

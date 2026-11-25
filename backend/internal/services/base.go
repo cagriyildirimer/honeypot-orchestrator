@@ -180,22 +180,12 @@ func (s *BaseTCPService) handleConnection(conn net.Conn) {
 	peerIP := tcpAddr.IP.String()
 	peerPort := tcpAddr.Port
 
-	dbCtx, dbCancel := context.WithTimeout(context.Background(), 3*time.Second)
-	blacklisted, err := s.defense.IsBlacklisted(dbCtx, peerIP)
-	dbCancel()
-	if err != nil {
-		log.Printf("[%s] Error checking blacklist for %s: %v\n", s.name, peerIP, err)
-	}
-	if blacklisted {
+	if s.defense != nil && s.defense.IsBlacklisted(peerIP) {
 		s.tarpitConnection(conn, peerIP, peerPort)
 		return
 	}
 
 	defer conn.Close()
-
-	dbCtx2, dbCancel2 := context.WithTimeout(context.Background(), 3*time.Second)
-	s.defense.RecordSuspiciousEvent(dbCtx2, peerIP)
-	dbCancel2()
 
 	// Note: Individual service handlers manage their own read/write deadlines
 	// since interactive protocols like SSH and SMB need longer sessions.
@@ -264,6 +254,13 @@ func (s *BaseTCPService) LogEvent(eventType string, fields map[string]interface{
 		payload[k] = v
 	}
 	s.logger.Log(payload)
+
+	// Only completed TCP handshakes reach here, so the source is not spoofed.
+	if s.defense != nil {
+		if ip, ok := fields["src_ip"].(string); ok && ip != "" {
+			s.defense.RecordSuspiciousEvent(ip, eventType)
+		}
+	}
 }
 
 type BaseUDPService struct {
@@ -411,19 +408,11 @@ func (s *BaseUDPService) readLoop() {
 func (s *BaseUDPService) handleDatagram(data []byte, srcAddr *net.UDPAddr) {
 	peerIP := srcAddr.IP.String()
 
-	dbCtx, dbCancel := context.WithTimeout(context.Background(), 3*time.Second)
-	blacklisted, err := s.defense.IsBlacklisted(dbCtx, peerIP)
-	dbCancel()
-	if err != nil {
-		log.Printf("[%s] Error checking blacklist for %s: %v\n", s.name, peerIP, err)
-	}
-	if blacklisted {
+	// UDP sources are trivially spoofed, so UDP traffic is only filtered
+	// against the blacklist and never counts towards an automated ban.
+	if s.defense != nil && s.defense.IsBlacklisted(peerIP) {
 		return
 	}
-
-	dbCtx2, dbCancel2 := context.WithTimeout(context.Background(), 3*time.Second)
-	s.defense.RecordSuspiciousEvent(dbCtx2, peerIP)
-	dbCancel2()
 
 	resp, err := s.datagramHandler(s.ctx, data, srcAddr)
 	if err != nil {

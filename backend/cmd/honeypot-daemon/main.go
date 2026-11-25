@@ -54,14 +54,6 @@ func main() {
 	}
 
 	defenseSys := defense.NewDefenseSystem(db)
-	defenseSys.RegisterHooks(
-		func(ip string) {
-			system.ApplyFirewallRule(ip)
-		},
-		func(ip string) {
-			system.RemoveFirewallRule(ip)
-		},
-	)
 	siemForwarder := siem.NewForwarder(db)
 	siemForwarder.Sync(context.Background())
 
@@ -73,7 +65,14 @@ func main() {
 	runCtx, runCancel := context.WithCancel(context.Background())
 	defer runCancel()
 
-	defenseSys.StartCleanupRoutine(runCtx)
+	// Every node keeps an in-memory copy of the black/whitelist, but only the
+	// node that hosts the decoys enforces bans in iptables: in LAN mode the
+	// web container lives in a different network namespace than the decoys.
+	var fwSync defense.FirewallSyncer
+	if os.Getenv("HONEYPOT_DECOYS_ENABLED") != "false" {
+		fwSync = system.SyncBlacklistFirewall
+	}
+	defenseSys.StartSync(runCtx, fwSync)
 
 	if err := orch.Start(runCtx); err != nil {
 		log.Fatalf("Failed to start Honeypot Orchestrator: %v\n", err)

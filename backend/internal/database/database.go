@@ -112,6 +112,8 @@ func (db *DB) initSchema(ctx context.Context) error {
 			details TEXT
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_audit_logs_timestamp ON audit_logs(timestamp DESC);`,
+		// NULL expires_at = permanent (manual) ban; automated bans carry a TTL.
+		`ALTER TABLE blacklist ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;`,
 	}
 
 	for _, q := range queries {

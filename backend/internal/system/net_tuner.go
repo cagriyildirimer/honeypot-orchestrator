@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"net"
 	"os"
 	"os/exec"
 	"strconv"
@@ -26,7 +25,7 @@ func runCommand(name string, args ...string) error {
 
 func SetupFirewall(activePorts []PortProto, webPort *int) {
 	runCommand("iptables", "-N", "HONEYPOT_INPUT")
-	runCommand("iptables", "-N", "HONEYPOT_BLACKLIST")
+	runCommand("iptables", "-N", blacklistChain)
 
 	runCommand("iptables", "-F", "HONEYPOT_INPUT")
 
@@ -43,7 +42,7 @@ func SetupFirewall(activePorts []PortProto, webPort *int) {
 		runCommand("iptables", "-A", "HONEYPOT_INPUT", "-p", "tcp", "--dport", strconv.Itoa(*webPort), "-j", "ACCEPT")
 	}
 
-	runCommand("iptables", "-A", "HONEYPOT_INPUT", "-j", "HONEYPOT_BLACKLIST")
+	runCommand("iptables", "-A", "HONEYPOT_INPUT", "-j", blacklistChain)
 
 	for _, p := range activePorts {
 		runCommand("iptables", "-A", "HONEYPOT_INPUT", "-p", p.Proto, "--dport", strconv.Itoa(p.Port), "-j", "ACCEPT")
@@ -111,8 +110,12 @@ func CleanupFirewall() {
 	runCommand("iptables", "-D", "INPUT", "-j", "HONEYPOT_INPUT")
 	runCommand("iptables", "-F", "HONEYPOT_INPUT")
 	runCommand("iptables", "-X", "HONEYPOT_INPUT")
-	runCommand("iptables", "-F", "HONEYPOT_BLACKLIST")
-	runCommand("iptables", "-X", "HONEYPOT_BLACKLIST")
+	runCommand("iptables", "-F", blacklistChain)
+	runCommand("iptables", "-X", blacklistChain)
+	runCommand("ip6tables", "-D", "INPUT", "-j", blacklistChain)
+	runCommand("ip6tables", "-F", blacklistChain)
+	runCommand("ip6tables", "-X", blacklistChain)
+	resetBlacklistState()
 	log.Println("Honeypot firewall cleanup completed.")
 }
 
@@ -224,24 +227,4 @@ func ApplyProfileNetworkSettings(
 	}
 	SetupFirewall(activePorts, wPort)
 	removeLegacyNFQueueRule()
-}
-
-func ApplyFirewallRule(ipOrMac string) {
-	if net.ParseIP(ipOrMac) != nil {
-		runCommand("iptables", "-A", "HONEYPOT_BLACKLIST", "-s", ipOrMac, "-j", "DROP")
-	} else if strings.Contains(ipOrMac, ":") {
-		runCommand("iptables", "-A", "HONEYPOT_BLACKLIST", "-m", "mac", "--mac-source", ipOrMac, "-j", "DROP")
-	} else {
-		runCommand("iptables", "-A", "HONEYPOT_BLACKLIST", "-s", ipOrMac, "-j", "DROP")
-	}
-}
-
-func RemoveFirewallRule(ipOrMac string) {
-	if net.ParseIP(ipOrMac) != nil {
-		runCommand("iptables", "-D", "HONEYPOT_BLACKLIST", "-s", ipOrMac, "-j", "DROP")
-	} else if strings.Contains(ipOrMac, ":") {
-		runCommand("iptables", "-D", "HONEYPOT_BLACKLIST", "-m", "mac", "--mac-source", ipOrMac, "-j", "DROP")
-	} else {
-		runCommand("iptables", "-D", "HONEYPOT_BLACKLIST", "-s", ipOrMac, "-j", "DROP")
-	}
 }

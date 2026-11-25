@@ -32,8 +32,8 @@ Orkestratör, uygulanan profile göre konteynerin ağ ad alanında (network name
 
 ## 🚨 Güvenlik & Otomatik Engelleme (Defense)
 
-- **Otomatik IP Engelleme**: Güvenli listede olmayan dış IP'ler belirli bir limitten fazla bağlantı denemesi (brute-force/scan) yaptığında otomatik kara listeye (blacklist) alınır.
-- **Pre-Connection Filtresi**: TCP tuzakları, gelen bağlantıları socket seviyesinde filtreler; kara listedeki IP'ler direkt düşürülür.
+- **Otomatik IP Engelleme (varsayılan: kapalı)**: Honeypot'un amacı saldırganı gözlemlemek olduğu için otomatik ban varsayılan olarak kapalıdır; panelden (Blacklist sayfası) açılabilir. Açıkken yalnızca kimlik denemeleri (`login_attempt`, `credential_attempt`) ve FTP bounce denemeleri sayılır; bir kaynak `HONEYPOT_AUTOBAN_WINDOW` (varsayılan `10m`) içinde `HONEYPOT_AUTOBAN_THRESHOLD` (varsayılan `30`) olaya ulaşırsa `HONEYPOT_AUTOBAN_TTL` (varsayılan `24h`) süreyle engellenir. Port taramaları, UDP trafiği (sahte kaynak adresi kolay) ve login sonrası komutlar ban sebebi değildir. Elle eklenen engeller süresizdir.
+- **Kara Liste Uygulaması**: Kara liste veritabanında tutulur; decoy servislerini çalıştıran konteyner bunu 15 saniyede bir okuyup `HONEYPOT_BLACKLIST` iptables/ip6tables zincirine yansıtır (yeniden başlatmadan sonra da). Ayrıca TCP tuzakları kara listedeki kaynakları uygulama seviyesinde tarpit'e alır. Girdiler IP, CIDR veya MAC adresi olmalıdır.
 - **Web Paneli Koruması**: Dashboard girişi PBKDF2 ile şifrelenmiştir ve brute-force korumalıdır (5 hata / 5 dakika limit). Oturumlar JWT/Cookie bazlı olarak yönetilir.
 
 ## 📊 Dashboard ve Arayüz

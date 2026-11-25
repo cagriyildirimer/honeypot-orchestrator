@@ -2,6 +2,7 @@ package web
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -107,6 +108,10 @@ func (s *Server) HandleAddWhitelist(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := s.defense.AddToWhitelist(r.Context(), req.IP, req.Description); err != nil {
+		if errors.Is(err, defense.ErrInvalidTarget) {
+			JSONResponse(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
 		JSONResponse(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
@@ -164,6 +169,10 @@ func (s *Server) HandleAddBlacklist(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := s.defense.AddToBlacklist(r.Context(), req.IP, req.Description); err != nil {
+		if errors.Is(err, defense.ErrInvalidTarget) {
+			JSONResponse(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
 		JSONResponse(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
