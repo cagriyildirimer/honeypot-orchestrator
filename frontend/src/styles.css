@@ -3951,6 +3951,12 @@ input:checked + .toggle-slider:before {
   border: 1px solid var(--success-border);
 }
 
+.greynoise-badge[data-class="suspicious"] {
+  background: var(--warning-soft, rgba(255, 176, 32, 0.12));
+  color: #f5a623;
+  border: 1px solid var(--warning-border, rgba(255, 176, 32, 0.35));
+}
+
 .greynoise-badge[data-class="unknown"] {
   background: var(--tag-neutral-bg);
   color: var(--muted);

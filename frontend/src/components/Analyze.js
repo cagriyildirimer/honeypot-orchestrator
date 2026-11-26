@@ -652,7 +652,7 @@ export function AnalyzePage(props) {
                   h(
                     "div",
                     { className: "attacker-lifecycle-stats" },
-                    h("span", { className: "attacker-lifecycle-badge badge-abuse" }, `Abuse: ${attacker.abuse_score || 0}%`),
+                    h("span", { className: "attacker-lifecycle-badge badge-abuse" }, typeof attacker.abuse_score === "number" ? `Abuse: ${attacker.abuse_score}%` : "Abuse: N/A"),
                     h("span", { className: "attacker-lifecycle-badge badge-events" }, `${attacker.event_count || 0} hits`)
                   )
                 );

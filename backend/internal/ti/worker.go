@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"log"
-	"os"
 	"time"
 
 	"honeypot-orchestrator/backend/internal/config"
@@ -76,24 +75,16 @@ func analyzeAndEnrich(ctx context.Context, db *database.DB, cfg *config.AppConfi
 	if err != nil {
 		log.Printf("[TI WORKER] Error reading cache: %v\n", err)
 		// Fallback to treat all as cache misses
-		cachedMap = make(map[string]string)
+		cachedMap = make(map[string]database.ThreatIntelEntry)
 	}
 
+	abuseKey, greyKey := Keys(cfg)
+	now := time.Now()
 	var toEnrich []string
 	for _, ip := range candidateIPs {
-		rawJSON, exists := cachedMap[ip]
-		if !exists {
+		entry, exists := cachedMap[ip]
+		if !exists || NeedsRefresh(entry.Data, entry.UpdatedAt, now, abuseKey != "", greyKey != "") {
 			toEnrich = append(toEnrich, ip)
-		} else {
-			var entry map[string]interface{}
-			if err := json.Unmarshal([]byte(rawJSON), &entry); err == nil {
-				c, _ := entry["country"].(string)
-				if c == "" || c == "Unknown" {
-					toEnrich = append(toEnrich, ip)
-				}
-			} else {
-				toEnrich = append(toEnrich, ip)
-			}
 		}
 	}
 
@@ -101,19 +92,7 @@ func analyzeAndEnrich(ctx context.Context, db *database.DB, cfg *config.AppConfi
 		return
 	}
 
-	log.Printf("[TI WORKER] Enriched cache misses: %d candidate IPs, querying Threat Intel APIs...\n", len(toEnrich))
-
-	// 3. Load AbuseIPDB and GreyNoise keys
-	abuseKey := cfg.ThreatIntel.AbuseIPDBKey
-	greyKey := cfg.ThreatIntel.GreyNoiseKey
-
-	// Environment variable overrides
-	if envAbuse := os.Getenv("HONEYPOT_TI_ABUSEIPDB_KEY"); envAbuse != "" {
-		abuseKey = envAbuse
-	}
-	if envGrey := os.Getenv("HONEYPOT_TI_GREYNOISE_KEY"); envGrey != "" {
-		greyKey = envGrey
-	}
+	log.Printf("[TI WORKER] Enriching %d IPs (cache miss or stale)...\n", len(toEnrich))
 
 	// 4. Run enrichment
 	enriched := EnrichAttackerIPs(dbCtx, toEnrich, abuseKey, greyKey)

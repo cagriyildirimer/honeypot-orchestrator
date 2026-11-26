@@ -324,12 +324,18 @@ func (db *DB) SaveSystemSetting(ctx context.Context, key, value string) error {
 	return err
 }
 
-func (db *DB) GetThreatIntelBulk(ctx context.Context, ips []string) (map[string]string, error) {
-	results := make(map[string]string)
+// ThreatIntelEntry is a cached enrichment result and when it was stored.
+type ThreatIntelEntry struct {
+	Data      string
+	UpdatedAt time.Time
+}
+
+func (db *DB) GetThreatIntelBulk(ctx context.Context, ips []string) (map[string]ThreatIntelEntry, error) {
+	results := make(map[string]ThreatIntelEntry)
 	if len(ips) == 0 {
 		return results, nil
 	}
-	query := "SELECT ip, data FROM threat_intel_cache WHERE ip = ANY($1)"
+	query := "SELECT ip, data, updated_at FROM threat_intel_cache WHERE ip = ANY($1)"
 	rows, err := db.Pool.Query(ctx, query, ips)
 	if err != nil {
 		return nil, err
@@ -338,11 +344,12 @@ func (db *DB) GetThreatIntelBulk(ctx context.Context, ips []string) (map[string]
 
 	for rows.Next() {
 		var ip, data string
-		if err := rows.Scan(&ip, &data); err == nil {
-			results[ip] = data
+		var updated time.Time
+		if err := rows.Scan(&ip, &data, &updated); err == nil {
+			results[ip] = ThreatIntelEntry{Data: data, UpdatedAt: updated}
 		}
 	}
-	return results, nil
+	return results, rows.Err()
 }
 
 func (db *DB) SaveThreatIntel(ctx context.Context, ip string, dataJSON string) error {

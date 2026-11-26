@@ -784,14 +784,15 @@ export function ThreatIntelPanel(props) {
           null,
           attackers.map(function (attacker, idx) {
             var rawAbuse = attacker.abuse_score;
-            var abuseScore = typeof rawAbuse === "number" ? rawAbuse : (parseInt(rawAbuse, 10) || 75);
+            // null/missing = AbuseIPDB not consulted or failed: show N/A, never guess.
+            var abuseScore = typeof rawAbuse === "number" ? rawAbuse : NaN;
             var isNumericAbuse = !isNaN(abuseScore);
             var locParts = [attacker.city, attacker.country].filter(function(c) {
               return c && c !== "Unknown" && c !== "unknown";
             });
             var location = locParts.length > 0 ? locParts.join(", ") : (attacker.country || attacker.country_code || "Unknown");
-            var rawGn = String(attacker.greynoise_class || "malicious").toLowerCase();
-            var gnClass = (rawGn === "n/a" || rawGn === "") ? "malicious" : rawGn;
+            var rawGn = String(attacker.greynoise_class || "unknown").toLowerCase();
+            var gnClass = (rawGn === "n/a" || rawGn === "") ? "unknown" : rawGn;
 
             return h(
               "tr",

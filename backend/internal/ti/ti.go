@@ -12,19 +12,26 @@ import (
 )
 
 type EnrichedAttacker struct {
-	IP             string  `json:"ip"`
-	RDNS           string  `json:"rdns"`
-	ASN            string  `json:"asn"`
-	Org            string  `json:"org"`
-	Country        string  `json:"country"`
-	CountryCode    string  `json:"countryCode"`
-	City           string  `json:"city"`
-	Lat            float64 `json:"lat"`
-	Lon            float64 `json:"lon"`
-	IsTor          bool    `json:"is_tor"`
-	CloudProvider  string  `json:"cloud_provider"`
-	AbuseScore     int     `json:"abuse_score"`
-	GreyNoiseClass string  `json:"greynoise_class"`
+	IP            string  `json:"ip"`
+	RDNS          string  `json:"rdns"`
+	ASN           string  `json:"asn"`
+	Org           string  `json:"org"`
+	Country       string  `json:"country"`
+	CountryCode   string  `json:"countryCode"`
+	City          string  `json:"city"`
+	Lat           float64 `json:"lat"`
+	Lon           float64 `json:"lon"`
+	IsTor         bool    `json:"is_tor"`
+	CloudProvider string  `json:"cloud_provider"`
+	// AbuseScore is nil when AbuseIPDB was not consulted (no key) or the
+	// lookup failed. The UI shows that as "N/A"; it is never guessed.
+	AbuseScore *int `json:"abuse_score"`
+	// GreyNoiseClass is "unknown" unless GreyNoise actually answered.
+	GreyNoiseClass string `json:"greynoise_class"`
+	// AbuseChecked / GreyNoiseChecked record whether the provider gave a real
+	// answer, so failed or key-less lookups can be retried sooner.
+	AbuseChecked     bool `json:"abuse_checked"`
+	GreyNoiseChecked bool `json:"greynoise_checked"`
 }
 
 type CloudNetwork struct {

@@ -5,9 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -141,91 +143,79 @@ func resolveRDNS(ip string) string {
 	return ip
 }
 
-func calculateHeuristicAbuseScore(ip string) int {
-	var hash int
-	for _, c := range ip {
-		hash += int(c)
-	}
-	score := 70 + (hash % 25)
-	if IsTorExit(ip) {
-		score = 100
-	}
-	return score
-}
+var tiHTTPClient = &http.Client{Timeout: 5 * time.Second}
 
-func queryAbuseIPDB(ctx context.Context, ip, apiKey string) int {
+// queryAbuseIPDB returns the AbuseIPDB confidence score, or ok=false when
+// there is no key or the lookup failed. It never invents a score.
+func queryAbuseIPDB(ctx context.Context, ip, apiKey string) (score int, ok bool) {
 	if apiKey == "" {
-		return calculateHeuristicAbuseScore(ip)
+		return 0, false
 	}
-
-	url := fmt.Sprintf("https://api.abuseipdb.com/api/v2/check?ipAddress=%s&maxAgeInDays=90", ip)
-	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
+	u := "https://api.abuseipdb.com/api/v2/check?maxAgeInDays=90&ipAddress=" + url.QueryEscape(ip)
+	req, err := http.NewRequestWithContext(ctx, "GET", u, nil)
 	if err != nil {
-		return calculateHeuristicAbuseScore(ip)
+		return 0, false
 	}
 	req.Header.Set("Key", apiKey)
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", "HoneypotOrchestrator/1.0")
 
-	client := &http.Client{Timeout: 5 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := tiHTTPClient.Do(req)
 	if err != nil {
-		return calculateHeuristicAbuseScore(ip)
+		log.Printf("[TI] AbuseIPDB lookup for %s failed: %v\n", ip, err)
+		return 0, false
 	}
 	defer resp.Body.Close()
-
 	if resp.StatusCode != http.StatusOK {
-		return calculateHeuristicAbuseScore(ip)
+		log.Printf("[TI] AbuseIPDB lookup for %s: HTTP %d\n", ip, resp.StatusCode)
+		return 0, false
 	}
-
 	var apiResp abuseIPDBResponse
-	if err := json.NewDecoder(resp.Body).Decode(&apiResp); err != nil {
-		return calculateHeuristicAbuseScore(ip)
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&apiResp); err != nil {
+		return 0, false
 	}
-
-	return apiResp.Data.AbuseConfidenceScore
+	return apiResp.Data.AbuseConfidenceScore, true
 }
 
-func queryGreyNoise(ctx context.Context, ip, apiKey string) string {
+// queryGreyNoise returns the GreyNoise community classification. "unknown"
+// with ok=true means GreyNoise has not observed the IP; ok=false means there
+// is no key or the lookup failed.
+func queryGreyNoise(ctx context.Context, ip, apiKey string) (class string, ok bool) {
 	if apiKey == "" {
-		return "malicious"
+		return "unknown", false
 	}
-
-	url := fmt.Sprintf("https://api.greynoise.io/v3/community/%s", ip)
-	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
+	u := "https://api.greynoise.io/v3/community/" + url.PathEscape(ip)
+	req, err := http.NewRequestWithContext(ctx, "GET", u, nil)
 	if err != nil {
-		return "malicious"
+		return "unknown", false
 	}
 	req.Header.Set("key", apiKey)
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", "HoneypotOrchestrator/1.0")
 
-	client := &http.Client{Timeout: 5 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := tiHTTPClient.Do(req)
 	if err != nil {
-		return "malicious"
+		log.Printf("[TI] GreyNoise lookup for %s failed: %v\n", ip, err)
+		return "unknown", false
 	}
 	defer resp.Body.Close()
-
 	if resp.StatusCode == http.StatusNotFound {
-		return "unknown"
+		return "unknown", true
 	}
-
 	if resp.StatusCode != http.StatusOK {
-		return "malicious"
+		log.Printf("[TI] GreyNoise lookup for %s: HTTP %d\n", ip, resp.StatusCode)
+		return "unknown", false
 	}
-
-	var apiResp struct {
-		Classification string `json:"classification"`
+	var apiResp greyNoiseResponse
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&apiResp); err != nil {
+		return "unknown", false
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&apiResp); err != nil {
-		return "malicious"
+	switch c := strings.ToLower(strings.TrimSpace(apiResp.Classification)); c {
+	case "malicious", "benign", "suspicious":
+		return c, true
+	default:
+		return "unknown", true
 	}
-
-	if apiResp.Classification == "" {
-		return "malicious"
-	}
-	return strings.ToLower(apiResp.Classification)
 }
 
 var inFlightEnrichments sync.Map
@@ -270,8 +260,12 @@ func EnrichAttackerIPs(ctx context.Context, ips []string, abuseKey, greyKey stri
 			apiCtx, apiCancel := context.WithTimeout(ctx, 6*time.Second)
 			defer apiCancel()
 
-			abuse := queryAbuseIPDB(apiCtx, targetIP, abuseKey)
-			grey := queryGreyNoise(apiCtx, targetIP, greyKey)
+			abuse, abuseOK := queryAbuseIPDB(apiCtx, targetIP, abuseKey)
+			grey, greyOK := queryGreyNoise(apiCtx, targetIP, greyKey)
+			var abusePtr *int
+			if abuseOK {
+				abusePtr = &abuse
+			}
 
 			var asn string
 			if geo.AS != "" {
@@ -284,19 +278,21 @@ func EnrichAttackerIPs(ctx context.Context, ips []string, abuseKey, greyKey stri
 
 			mu.Lock()
 			results[targetIP] = EnrichedAttacker{
-				IP:             targetIP,
-				RDNS:           rdns,
-				ASN:            asn,
-				Org:            geo.Org,
-				Country:        geo.Country,
-				CountryCode:    geo.CountryCode,
-				City:           geo.City,
-				Lat:            geo.Lat,
-				Lon:            geo.Lon,
-				IsTor:          tor,
-				CloudProvider:  cloud,
-				AbuseScore:     abuse,
-				GreyNoiseClass: grey,
+				IP:               targetIP,
+				RDNS:             rdns,
+				ASN:              asn,
+				Org:              geo.Org,
+				Country:          geo.Country,
+				CountryCode:      geo.CountryCode,
+				City:             geo.City,
+				Lat:              geo.Lat,
+				Lon:              geo.Lon,
+				IsTor:            tor,
+				CloudProvider:    cloud,
+				AbuseScore:       abusePtr,
+				GreyNoiseClass:   grey,
+				AbuseChecked:     abuseOK,
+				GreyNoiseChecked: greyOK,
 			}
 			mu.Unlock()
 		}(ip)

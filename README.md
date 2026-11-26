@@ -12,7 +12,7 @@ Proje tamamen Dockerize edilmiş ve görev odaklı mikroservislere ayrılmışt�
 - **`honeypot-web`**: FastAPI tabanlı arka plan (backend) sunucusu. Frontend'in API isteklerini karşılar, kimlik doğrulama, session yönetimi ve veritabanı okuma işlemlerini yapar. Yetkisiz (non-root) çalışır.
 - **`honeypot-decoy`**: Esas tuzak servislerini (HTTP, SSH, FTP, SMB, RDP vb.) başlatan ve yöneten modüldür. `SERVICE_REGISTRY` yapısı ile eklenti (plug-and-play) mantığında çalışır.
 - **`honeypot-system`**: İşletim sisteminin ağ kimliğini (sysctl TTL, TCP Window, SACK) ve dinamik güvenlik duvarı (iptables) kurallarını yönetir. Root yetkileri (`NET_ADMIN`) ile çalışır.
-- **`honeypot-ti`**: Threat Intelligence (Tehdit İstihbaratı) işçisidir. Belirli aralıklarla veritabanındaki yeni IP adreslerini tarar; AbuseIPDB, GreyNoise, Tor Exit Node ve GeoIP veritabanları üzerinden saldırgan IP'lerini zenginleştirir.
+- **`honeypot-ti`**: Threat Intelligence (Tehdit İstihbaratı) işçisidir. Belirli aralıklarla veritabanındaki yeni IP adreslerini tarar; AbuseIPDB, GreyNoise, Tor Exit Node ve GeoIP veritabanları üzerinden saldırgan IP'lerini zenginleştirir. API anahtarı yoksa veya sorgu başarısız olursa skor uydurulmaz: Abuse skoru `N/A`, GreyNoise sınıfı `unknown` gösterilir. Sonuçlar 24 saat önbelleklenir; eksik kalan (hata alan ya da sonradan anahtar eklenen) kayıtlar 1 saat sonra yeniden sorgulanır.
 - **`postgres`**: Sistem state'ini, olay (event) loglarını, kullanıcı ayarlarını ve TI önbelleğini saklayan merkezi veritabanı sunucusudur.
 
 ## 🛡️ Profiller ve Yüzeyler
