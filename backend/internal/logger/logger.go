@@ -163,7 +163,16 @@ const dbWriteTimeout = 10 * time.Second
 // writeBatch inserts a batch with COPY. If the batch is rejected, events are
 // retried one by one so that a single bad row cannot discard the whole batch.
 func (el *EventLogger) writeBatch(batch []*database.Event) {
+	if el.db == nil {
+		return // NewDiscardLogger
+	}
 	writeBatchWithFallback(el.db, batch)
+}
+
+// NewDiscardLogger returns a logger that accepts events and drops them. It is
+// meant for tests of components that log.
+func NewDiscardLogger() *EventLogger {
+	return NewEventLogger(nil, 1024, nil)
 }
 
 func writeBatchWithFallback(db eventInserter, batch []*database.Event) (written, dropped int) {

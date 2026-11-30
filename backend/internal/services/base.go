@@ -40,6 +40,9 @@ type BaseTCPService struct {
 	mu                sync.RWMutex
 	tlsConfig         *tls.Config
 	connectionHandler func(ctx context.Context, conn net.Conn) error
+	// conns tracks open client connections so Stop can close them; without
+	// this, Stop waited for every attacker session (and tarpits never end).
+	conns map[net.Conn]struct{}
 }
 
 func NewBaseTCPService(
@@ -102,6 +105,7 @@ func (s *BaseTCPService) Start(ctx context.Context) error {
 
 	s.listener = l
 	s.isRunning = true
+	s.conns = make(map[net.Conn]struct{})
 	s.ctx, s.cancel = context.WithCancel(ctx)
 	s.mu.Unlock()
 
@@ -124,6 +128,9 @@ func (s *BaseTCPService) Stop() error {
 	s.isRunning = false
 	s.cancel()
 	s.listener.Close()
+	for c := range s.conns {
+		c.Close()
+	}
 	s.mu.Unlock()
 
 	s.wg.Wait()
@@ -150,9 +157,14 @@ func (s *BaseTCPService) acceptLoop() {
 			}
 		}
 
+		if !s.trackConn(conn) {
+			conn.Close()
+			return
+		}
 		s.wg.Add(1)
 		go func(c net.Conn) {
 			defer s.wg.Done()
+			defer s.untrackConn(c)
 			defer func() {
 				if r := recover(); r != nil {
 					remote := "unknown"
@@ -165,6 +177,25 @@ func (s *BaseTCPService) acceptLoop() {
 			s.handleConnection(c)
 		}(conn)
 	}
+}
+
+// trackConn registers an accepted connection; it reports false when the
+// service is already stopping, in which case the caller must close it.
+func (s *BaseTCPService) trackConn(c net.Conn) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.isRunning {
+		return false
+	}
+	s.conns[c] = struct{}{}
+	return true
+}
+
+func (s *BaseTCPService) untrackConn(c net.Conn) {
+	s.mu.Lock()
+	delete(s.conns, c)
+	s.mu.Unlock()
+	c.Close()
 }
 
 func (s *BaseTCPService) handleConnection(conn net.Conn) {
@@ -214,6 +245,9 @@ func (s *BaseTCPService) tarpitConnection(conn net.Conn, peerIP string, peerPort
 
 	buffer := make([]byte, 128)
 	for {
+		if s.ctx.Err() != nil {
+			break
+		}
 		// Set a long read deadline
 		conn.SetReadDeadline(time.Now().Add(15 * time.Second))
 		_, err := conn.Read(buffer)
@@ -229,8 +263,15 @@ func (s *BaseTCPService) tarpitConnection(conn net.Conn, peerIP string, peerPort
 			}
 			break
 		}
-		// Slow down response to a crawl to trap their socket threads
-		time.Sleep(15 * time.Second)
+		// Slow down response to a crawl to trap their socket threads; stop
+		// waiting as soon as the service shuts down.
+		select {
+		case <-s.ctx.Done():
+		case <-time.After(15 * time.Second):
+		}
+		if s.ctx.Err() != nil {
+			break
+		}
 		conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 		_, err = conn.Write([]byte("\r\n"))
 		if err != nil {

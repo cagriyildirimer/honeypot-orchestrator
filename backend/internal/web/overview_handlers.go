@@ -86,24 +86,6 @@ func (s *Server) getActiveProfileName(ctx context.Context) string {
 	return s.config.Profile
 }
 
-func (s *Server) getRunningServices(ctx context.Context) map[string]bool {
-	running := make(map[string]bool)
-	val, err := s.db.GetSystemSetting(ctx, "orchestrator_state")
-	if err == nil {
-		var state map[string]interface{}
-		if err := json.Unmarshal([]byte(val), &state); err == nil {
-			if list, ok := state["running_services"].([]interface{}); ok {
-				for _, item := range list {
-					if name, ok := item.(string); ok {
-						running[name] = true
-					}
-				}
-			}
-		}
-	}
-	return running
-}
-
 func (s *Server) HandleStatus(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	displayHost := getDisplayHost(r)
