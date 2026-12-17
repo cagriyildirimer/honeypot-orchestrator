@@ -20,6 +20,29 @@ import (
 // and NET_BIND_SERVICE for decoy ports below 1024.
 var DecoyCapabilities = []uintptr{unix.CAP_NET_ADMIN, unix.CAP_NET_BIND_SERVICE}
 
+// FirewallCapabilities is what the decoy pod's firewall guard keeps.
+var FirewallCapabilities = []uintptr{unix.CAP_NET_ADMIN}
+
+// BindOnlyCapabilities is what decoys keep when the firewall is external.
+var BindOnlyCapabilities = []uintptr{unix.CAP_NET_BIND_SERVICE}
+
+// CapNames names capabilities for logs.
+func CapNames(caps []uintptr) string {
+	names := map[uintptr]string{unix.CAP_NET_ADMIN: "NET_ADMIN", unix.CAP_NET_BIND_SERVICE: "NET_BIND_SERVICE"}
+	out := make([]string, 0, len(caps))
+	for _, c := range caps {
+		if n, ok := names[c]; ok {
+			out = append(out, n)
+		} else {
+			out = append(out, fmt.Sprintf("cap%d", c))
+		}
+	}
+	if len(out) == 0 {
+		return "no capabilities"
+	}
+	return strings.Join(out, ", ")
+}
+
 // ParseUser parses "uid:gid" (numeric).
 func ParseUser(spec string) (uid, gid int, err error) {
 	parts := strings.SplitN(strings.TrimSpace(spec), ":", 2)

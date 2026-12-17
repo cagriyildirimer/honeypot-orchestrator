@@ -104,19 +104,97 @@ services:
     pids_limit: 256
     restart: unless-stopped
 
+  # Network guard of the decoy pod. It owns the network namespace (ports
+  # and networks are declared here; the decoys join it) and is the only
+  # process in it with NET_ADMIN. Outbound it allows replies to attackers,
+  # the database and the sandbox broker, the configured SIEM, and (if payload
+  # fetching is on) rate-limited HTTP(S) to public addresses; the LAN, cloud
+  # metadata and every other destination are refused and reported as
+  # egress_blocked. It also applies the inbound allowlist, the blacklist and
+  # the OS fingerprint. Without it the decoys do not start (fail closed).
+  # Note: if this container is recreated, recreate the decoys too
+  # (docker compose up -d), as they live in its network namespace.
+  honeypot-firewall:
+    <<: *hardening
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: honeypot-firewall-lan
+    depends_on:
+      - postgres
+    cap_add:
+      - NET_ADMIN
+      # Only for the start-up setuid; dropped right after.
+      - SETUID
+      - SETGID
+    read_only: true
+    tmpfs:
+      - /tmp:size=8m,mode=1777
+    environment:
+      HONEYPOT_ROLE: "firewall"
+      HONEYPOT_PROFILE: "windows_server"
+      HONEYPOT_WEB_ENABLED: "false"
+      HONEYPOT_RUN_AS: "65534:65534"
+      HONEYPOT_DB_MIGRATE: "false"
+      HONEYPOT_DB_URL: "postgresql://honeypot_decoy:${HONEYPOT_DECOY_DB_PASSWORD:?HONEYPOT_DECOY_DB_PASSWORD is not set in .env - run ./setup.sh}@postgres:5432/honeypot"
+      HONEYPOT_EGRESS_ALLOW: "postgres:5432,honeypot-sandbox:7022"
+      HONEYPOT_PAYLOAD_FETCH: "${HONEYPOT_PAYLOAD_FETCH:-true}"
+      HONEYPOT_EGRESS_FETCH_RATE: "${HONEYPOT_EGRESS_FETCH_RATE:-20/minute}"
+      HONEYPOT_SERVICE_HTTP_WINDOWS_PORT: 80
+      HONEYPOT_SERVICE_HTTP_LINUX_PORT: 80
+      HONEYPOT_SERVICE_SSH_WINDOWS_PORT: 22
+      HONEYPOT_SERVICE_SSH_LINUX_PORT: 22
+      HONEYPOT_SERVICE_FTP_LINUX_PORT: 21
+      HONEYPOT_SERVICE_FTP_WINDOWS_PORT: 21
+      HONEYPOT_SERVICE_TELNET_LINUX_PORT: 23
+      HONEYPOT_SERVICE_DNS_WINDOWS_PORT: 53
+      HONEYPOT_SERVICE_SMB_WINDOWS_PORT: 445
+      HONEYPOT_SERVICE_NETBIOS_WINDOWS_PORT: 139
+      HONEYPOT_SERVICE_NBTNNS_WINDOWS_PORT: 137
+      HONEYPOT_SERVICE_LLMNR_WINDOWS_PORT: 5355
+      HONEYPOT_SERVICE_RPC_WINDOWS_PORT: 135
+      HONEYPOT_SERVICE_LDAP_WINDOWS_PORT: 389
+      HONEYPOT_SERVICE_LDAPS_WINDOWS_PORT: 636
+      HONEYPOT_SERVICE_MSSQL_WINDOWS_PORT: 1433
+      HONEYPOT_SERVICE_RDP_WINDOWS_PORT: 3389
+      HONEYPOT_SERVICE_WINRM_WINDOWS_PORT: 5985
+    volumes:
+      - ./config.yaml:/app/config.yaml:ro
+    networks:
+      a_macvlan:
+        ipv4_address: "${HONEYPOT_LAN_IP:?Set HONEYPOT_LAN_IP to the reserved LAN IP for the container}"
+      default:
+      sandbox_ctl:
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/firewall-ready"]
+      interval: 3s
+      timeout: 2s
+      retries: 100
+      start_period: 5s
+    mem_limit: 128m
+    cpus: 0.5
+    pids_limit: 64
+    restart: unless-stopped
+
   # Decoys: logs in as the append-only honeypot_decoy DB role and drops from
-  # root to uid 65534 at start, keeping only NET_ADMIN (iptables: firewall,
-  # blacklist, fingerprint mangle) and NET_BIND_SERVICE (ports < 1024).
+  # root to uid 65534 at start, keeping only NET_BIND_SERVICE (ports < 1024).
+  # Rules (firewall, blacklist, fingerprint) belong to honeypot-firewall.
   honeypot-decoys:
     <<: *hardening
     build:
       context: ./backend
       dockerfile: Dockerfile
     container_name: honeypot-decoys-lan
+    # Shares the firewall's network namespace (its ports, its rules) and only
+    # starts once the egress filter is in place.
+    network_mode: "service:honeypot-firewall"
     depends_on:
-      - postgres
+      postgres:
+        condition: service_started
+      honeypot-firewall:
+        condition: service_healthy
     cap_add:
-      - NET_ADMIN
+      # No NET_ADMIN: the rules belong to honeypot-firewall.
       - NET_BIND_SERVICE
       # Only for the start-up chown and setuid; dropped right after.
       - CHOWN
@@ -139,6 +217,9 @@ services:
       HONEYPOT_STATE_DIR: "/app/state"
       HONEYPOT_RUN_AS: "65534:65534"
       HONEYPOT_DB_MIGRATE: "false"
+      HONEYPOT_FIREWALL: "external"
+      HONEYPOT_PAYLOAD_FETCH: "${HONEYPOT_PAYLOAD_FETCH:-true}"
+      HONEYPOT_PAYLOAD_QUOTA_MB: "${HONEYPOT_PAYLOAD_QUOTA_MB:-512}"
       # High-interaction sandbox (see honeypot-sandbox below).
       HONEYPOT_SANDBOX_ADDR: "honeypot-sandbox:7022"
       HONEYPOT_SANDBOX_TOKEN: "${HONEYPOT_SANDBOX_TOKEN:?HONEYPOT_SANDBOX_TOKEN is not set in .env - run ./setup.sh}"
@@ -170,11 +251,6 @@ services:
       - honeypot_state:/app/state
       # config.yaml is only read by the daemon, never written.
       - ./config.yaml:/app/config.yaml:ro
-    networks:
-      a_macvlan:
-        ipv4_address: "${HONEYPOT_LAN_IP:?Set HONEYPOT_LAN_IP to the reserved LAN IP for the container}"
-      default:
-      sandbox_ctl:
     mem_limit: 768m
     cpus: 1.5
     pids_limit: 512

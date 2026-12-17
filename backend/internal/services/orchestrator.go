@@ -90,6 +90,10 @@ func NewOrchestrator(
 	o.applyNetwork = func(profileName string, ports []system.PortProto) {
 		system.ApplyProfileNetworkSettings(profileName, o.logger, ports, o.config.Web.Port, o.config.Web.Enabled)
 	}
+	if externalFirewall() {
+		// The pod's firewall guard follows orchestrator_running itself.
+		o.applyNetwork = func(string, []system.PortProto) {}
+	}
 
 	// Initialize all possible services (in stopped state)
 	prof := profiles.GetProfile(o.activeProfile)
@@ -191,7 +195,9 @@ func (o *Orchestrator) Stop() error {
 	}
 	wg.Wait()
 
-	system.CleanupFirewall()
+	if !externalFirewall() {
+		system.CleanupFirewall()
+	}
 	return nil
 }
 
@@ -609,3 +615,7 @@ func (b *BaseTCPService) PortNameHost() string {
 func (b *BaseUDPService) PortNameHost() string {
 	return b.host
 }
+
+// externalFirewall: iptables are managed by the decoy pod's firewall guard
+// (HONEYPOT_FIREWALL=external), not by this process.
+func externalFirewall() bool { return os.Getenv("HONEYPOT_FIREWALL") == "external" }

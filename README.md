@@ -10,8 +10,14 @@ Proje Docker ile çalışır ve görev odaklı servislere ayrılmıştır:
 
 - **`frontend`**: React tabanlı modern Single Page Application (SPA). Nginx üzerinden **yalnızca HTTPS** ile sunulur (standart modda `https://<sunucu>:8443`, LAN modunda `https://<sunucu>`; düz HTTP portu yalnızca yönlendirir). HSTS, CSP ve diğer güvenlik başlıkları açıktır; oturum çerezi `Secure` + `HttpOnly`.
 - **`honeypot-web`**: Yalnızca panel API'si. Saldırganın dokunduğu hiçbir şeyi çalıştırmaz: yetkisiz kullanıcı (65534), sıfır Linux yetkisi, salt-okunur kök dosya sistemi. Şemayı taşıyan (migration) tek düğümdür.
+- **`honeypot-firewall`**: Decoy pod'unun ağ bekçisi. Ağ alanının (portlar, ağlar) sahibi odur; decoy'lar bu ağ alanına katılır. NET_ADMIN yetkisi yalnızca onda var, bu yüzden decoy tamamen ele geçirilse bile kuralları değiştiremez.
+  - Dışarıya yalnızca saldırgana verilen yanıtlara, veritabanına, sandbox broker'ına, tanımlı SIEM hedefine ve (payload çekme açıksa) dakikada 20 bağlantıyla sınırlı, herkese açık adreslere HTTP(S) çıkışına izin verir.
+  - LAN, host, bulut metadata adresi ve diğer her şey reddedilir ve `egress_blocked` olayı olarak raporlanır: decoy'un ele geçirildiğinin en net işareti.
+  - Gelen port izin listesini, blacklist'i ve profilin işletim sistemi parmak izini (TTL, TCP seçenekleri) de bu servis uygular.
+  - Kurallar yerleşmeden decoy'lar başlamaz. Firewall konteyneri yeniden oluşturulursa decoy'ları da yeniden başlatın (`docker compose up -d`).
 - **`honeypot-decoys`**: HTTP, SSH, FTP, SMB, RDP gibi decoy listener'ları. Saldırganın konuştuğu tek konteyner olduğu için en az yetkiyle çalışır:
-  - Root olarak başlar, yalnızca volume sahipliğini düzeltir ve hemen uid 65534'e düşer; elinde yalnızca `NET_ADMIN` (iptables) ve `NET_BIND_SERVICE` (1024 altı portlar) kalır.
+  - Root olarak başlar, yalnızca volume sahipliğini düzeltir ve hemen uid 65534'e düşer; elinde yalnızca `NET_BIND_SERVICE` (1024 altı portlar) kalır.
+  - İndirme denemeleri dakikada 20 (IP başına 5) ile sınırlı (`HONEYPOT_PAYLOAD_RATE`, `HONEYPOT_PAYLOAD_RATE_PER_IP`). Yakalanan dosyalar aynı içerik bir kez olacak şekilde saklanır; klasör `HONEYPOT_PAYLOAD_QUOTA_MB` (varsayılan 512) sınırını aşınca en eskiler silinir.
   - Postgres'e ayrı `honeypot_decoy` rolüyle bağlanır. Bu rol olay ve TTY kaydı **ekleyebilir** ama okuyamaz, değiştiremez, silemez; panel kullanıcılarını, oturumları, TI önbelleğini göremez; tablo oluşturamaz/silemez. Decoy süreci tamamen ele geçirilse bile kendi izini silemez ve panele sıçrayamaz.
   - SSH host anahtarları (RSA, ECDSA, Ed25519) `honeypot_state` volume'unda kalıcıdır; yeniden başlatmada değişip geri dönen saldırgana "host key changed" uyarısı vermez.
 - **`honeypot-sandbox`** (yüksek etkileşim): Yemden aldığı şifreyle giren saldırgan (varsayılan `HONEYPOT_SANDBOX_POLICY=breadcrumb`), emüle shell yerine **gerçek bir Ubuntu bash'ine** alınır. Konteyner aynı persona'yı taşır: hostname, kullanıcılar, kernel sürümü ve yem dosyaları aynıdır.

@@ -1,5 +1,25 @@
 # Honeypot Orchestrator - Memory & Next Steps
 
+## 2026-12-17 — Egress filtresi ve payload kotası (Faz 2'nin kalanı)
+
+- Yeni rol `HONEYPOT_ROLE=firewall` (`internal/firewall`), compose'da `honeypot-firewall`:
+  - Pod düzeni: ağ alanının ve portların sahibi firewall, decoy'lar `network_mode: service:honeypot-firewall` ile katılıyor. Firewall'un healthcheck'i `/tmp/firewall-ready` dosyasını bekliyor; decoy'lar ancak o sağlıklı olunca başlıyor (fail closed).
+  - NET_ADMIN yalnızca firewall'da (uid 65534'e düşüyor, tek yetkisi NET_ADMIN). Decoy'da yalnızca NET_BIND_SERVICE var (`HONEYPOT_FIREWALL=external`); orkestratör iptables'a dokunmuyor.
+- Egress (OUTPUT, `HONEYPOT_EGRESS` zinciri, yeni zincir takılıp eskisi sökülerek boşluksuz değiştiriliyor):
+  - İzin verilenler: lo, ESTABLISHED/RELATED, `HONEYPOT_EGRESS_ALLOW` (postgres:5432, honeypot-sandbox:7022; 30 sn'de bir yeniden çözülüyor), `siem_config` hedefleri, hız sınırlı (`HONEYPOT_EGRESS_FETCH_RATE`, varsayılan 20/dk) herkese açık adreslere TCP 80/443.
+  - Özel ve rezerve aralıklar `HONEYPOT_EGRESS_LAN` zincirine, geri kalan her şey `HONEYPOT_EGRESS_DENY` zincirine gidip REJECT ediliyor. Sayaçlar dakikada bir okunuyor, artış olursa `egress_blocked` olayı (lan, internet, ipv6) loglanıyor.
+  - IPv6'da yalnızca yanıt trafiğine izin var; global IPv6 adresi olup ip6tables çalışmıyorsa firewall başlamıyor.
+- Gelen trafik, blacklist ve parmak izi: firewall `orchestrator_state` (profil) ve `orchestrator_running` (portlar) ayarlarını 10 sn'de bir izliyor. Blacklist `defense.StartSync` ile, panelin silme yetkisi olmadan uygulanıyor.
+- Uygulama tarafı (`tcp/payload_limits.go`):
+  - İndirme hız sınırı: dakikada 20, IP başına 5; aşılırsa `rate_limited`.
+  - Aynı sha256 bir kez saklanıyor; `HONEYPOT_PAYLOAD_QUOTA_MB` (512) aşılınca en eskiler siliniyor.
+- Gerçek Docker ile doğrulandı:
+  - Decoy'un CapEff değeri yalnızca 0x400; root olarak exec edilse bile iptables'a dokunamıyor.
+  - Host, LAN, 169.254.169.254, 1.1.1.1:22 ve 8.8.8.8:53 engellendi; postgres, broker ve example.com açık.
+  - `egress_blocked` olayı LAN ve internet ayrımıyla loglandı.
+  - SSH ve sandbox akışı çalıştı; ban firewall'da uygulandı; profil değişince 14 port ve Windows parmak izi geldi.
+- Bilinen sınır: firewall konteyneri yeniden oluşturulursa decoy'lar ağsız kalır; `docker compose up -d` ile ikisi birlikte kalkmalı.
+
 ## 2026-12-17 — G adımı (yüksek etkileşimli sandbox)
 
 - Akış: zayıf şifreyle giren saldırgan emüle shell'de kalır; yemden aldığı şifreyle (deploy, svc_backup, dbadmin) dönen kişi gerçek bir Ubuntu bash'ine alınır. Politika `HONEYPOT_SANDBOX_POLICY=breadcrumb|all|off`; yalnızca Linux persona'larında ve SSH'ta.

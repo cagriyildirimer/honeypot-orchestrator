@@ -84,31 +84,32 @@ services:
     pids_limit: 256
     restart: unless-stopped
 
-  # Decoys: the only container attackers talk to. It logs in to Postgres as
-  # honeypot_decoy (append-only: it cannot read or erase evidence, panel
-  # users or sessions) and starts as root only to own its volumes, then
-  # drops to uid 65534 keeping just NET_ADMIN (iptables) and
-  # NET_BIND_SERVICE (ports < 1024). It has no route to the panel API.
-  honeypot-decoys:
+  # Network guard of the decoy pod. It owns the network namespace (ports
+  # and networks are declared here; the decoys join it) and is the only
+  # process in it with NET_ADMIN. Outbound it allows replies to attackers,
+  # the database and the sandbox broker, the configured SIEM, and (if payload
+  # fetching is on) rate-limited HTTP(S) to public addresses; the LAN, cloud
+  # metadata and every other destination are refused and reported as
+  # egress_blocked. It also applies the inbound allowlist, the blacklist and
+  # the OS fingerprint. Without it the decoys do not start (fail closed).
+  # Note: if this container is recreated, recreate the decoys too
+  # (docker compose up -d), as they live in its network namespace.
+  honeypot-firewall:
     <<: *hardening
     build:
       context: ./backend
       dockerfile: Dockerfile
-    container_name: honeypot-decoys
+    container_name: honeypot-firewall
     depends_on:
       - postgres
     cap_add:
       - NET_ADMIN
-      - NET_BIND_SERVICE
-      # Only for the start-up chown and setuid; dropped right after.
-      - CHOWN
-      - FOWNER
-      - DAC_OVERRIDE
+      # Only for the start-up setuid; dropped right after.
       - SETUID
       - SETGID
     read_only: true
     tmpfs:
-      - /tmp:size=64m,mode=1777
+      - /tmp:size=8m,mode=1777
     ports:
       # Windows/Linux TCP Decoy Ports
       - "8080:8080" # HTTP Linux
@@ -131,6 +132,63 @@ services:
       - "5355:5355/udp" # LLMNR Windows
       - "137:137/udp"  # NBTNNS Windows
     environment:
+      HONEYPOT_ROLE: "firewall"
+      HONEYPOT_PROFILE: "windows_server"
+      HONEYPOT_WEB_ENABLED: "false"
+      HONEYPOT_RUN_AS: "65534:65534"
+      HONEYPOT_DB_MIGRATE: "false"
+      HONEYPOT_DB_URL: "postgresql://honeypot_decoy:${HONEYPOT_DECOY_DB_PASSWORD:?HONEYPOT_DECOY_DB_PASSWORD is not set in .env - run ./setup.sh}@postgres:5432/honeypot"
+      HONEYPOT_EGRESS_ALLOW: "postgres:5432,honeypot-sandbox:7022"
+      HONEYPOT_PAYLOAD_FETCH: "${HONEYPOT_PAYLOAD_FETCH:-true}"
+      HONEYPOT_EGRESS_FETCH_RATE: "${HONEYPOT_EGRESS_FETCH_RATE:-20/minute}"
+    volumes:
+      - ./config.yaml:/app/config.yaml:ro
+    networks:
+      - default
+      - sandbox_ctl
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/firewall-ready"]
+      interval: 3s
+      timeout: 2s
+      retries: 100
+      start_period: 5s
+    mem_limit: 128m
+    cpus: 0.5
+    pids_limit: 64
+    restart: unless-stopped
+
+  # Decoys: the only container attackers talk to. It logs in to Postgres as
+  # honeypot_decoy (append-only: it cannot read or erase evidence, panel
+  # users or sessions) and starts as root only to own its volumes, then
+  # drops to uid 65534 keeping only NET_BIND_SERVICE (ports < 1024). It has
+  # no route to the panel API and cannot change the firewall rules.
+  honeypot-decoys:
+    <<: *hardening
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: honeypot-decoys
+    # Shares the firewall's network namespace (its ports, its rules) and only
+    # starts once the egress filter is in place.
+    network_mode: "service:honeypot-firewall"
+    depends_on:
+      postgres:
+        condition: service_started
+      honeypot-firewall:
+        condition: service_healthy
+    cap_add:
+      # No NET_ADMIN: the rules belong to honeypot-firewall.
+      - NET_BIND_SERVICE
+      # Only for the start-up chown and setuid; dropped right after.
+      - CHOWN
+      - FOWNER
+      - DAC_OVERRIDE
+      - SETUID
+      - SETGID
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    environment:
       HONEYPOT_HOST: "0.0.0.0"
       HONEYPOT_PROFILE: "windows_server"
       HONEYPOT_LOGIN_POLICY: "${HONEYPOT_LOGIN_POLICY:-weak}"
@@ -142,6 +200,9 @@ services:
       HONEYPOT_STATE_DIR: "/app/state"
       HONEYPOT_RUN_AS: "65534:65534"
       HONEYPOT_DB_MIGRATE: "false"
+      HONEYPOT_FIREWALL: "external"
+      HONEYPOT_PAYLOAD_FETCH: "${HONEYPOT_PAYLOAD_FETCH:-true}"
+      HONEYPOT_PAYLOAD_QUOTA_MB: "${HONEYPOT_PAYLOAD_QUOTA_MB:-512}"
       # High-interaction sandbox (see honeypot-sandbox below).
       HONEYPOT_SANDBOX_ADDR: "honeypot-sandbox:7022"
       HONEYPOT_SANDBOX_TOKEN: "${HONEYPOT_SANDBOX_TOKEN:?HONEYPOT_SANDBOX_TOKEN is not set in .env - run ./setup.sh}"
@@ -152,9 +213,6 @@ services:
       # Persistent SSH host keys: a key that changes on restart is a tell.
       - honeypot_state:/app/state
       - ./config.yaml:/app/config.yaml:ro
-    networks:
-      - default
-      - sandbox_ctl
     mem_limit: 768m
     cpus: 1.5
     pids_limit: 512

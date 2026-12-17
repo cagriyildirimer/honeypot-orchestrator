@@ -166,20 +166,35 @@ func sanitizeFilename(name string) string {
 }
 
 // storeCapturedPayload writes the payload to disk and returns its path.
+// Identical payloads are stored once, and the directory is kept under the
+// quota by deleting the oldest captures first.
 func storeCapturedPayload(srcIP, filename string, data []byte) string {
+	return storeCapturedPayloadIn(payloadCaptureDir, payloadQuotaBytes(), srcIP, filename, data)
+}
+
+func storeCapturedPayloadIn(dir string, quota int64, srcIP, filename string, data []byte) string {
 	if len(data) == 0 {
 		return ""
 	}
-	if err := os.MkdirAll(payloadCaptureDir, 0750); err != nil {
+	storeMu.Lock()
+	defer storeMu.Unlock()
+	if err := os.MkdirAll(dir, 0750); err != nil {
 		return ""
 	}
 	sum := sha256.Sum256(data)
+	tag := hex.EncodeToString(sum[:8])
+	if p := existingCopy(dir, tag); p != "" {
+		return p
+	}
+	if !makeRoom(dir, int64(len(data)), quota) {
+		return ""
+	}
 	name := fmt.Sprintf("%s_%s_%s_%s",
 		time.Now().UTC().Format("20060102_150405"),
 		sanitizeFilename(srcIP),
-		hex.EncodeToString(sum[:8]),
+		tag,
 		sanitizeFilename(filename))
-	path := filepath.Join(payloadCaptureDir, name)
+	path := filepath.Join(dir, name)
 	if err := os.WriteFile(path, data, 0640); err != nil {
 		return ""
 	}
@@ -190,9 +205,13 @@ func storeCapturedPayload(srcIP, filename string, data []byte) string {
 // the payload, logs captured_payload or download_attempt, and returns the
 // number of bytes fetched (0 when nothing was fetched).
 func captureDownload(rawURL, filename, srcIP string, baseFields map[string]interface{}, logEvent func(eventType string, fields map[string]interface{})) int {
-	ctx, cancel := context.WithTimeout(context.Background(), payloadFetchTimeout)
-	data, status := fetchPayload(ctx, rawURL)
-	cancel()
+	var data []byte
+	status := "rate_limited"
+	if payloadFetchAllowed(srcIP) {
+		ctx, cancel := context.WithTimeout(context.Background(), payloadFetchTimeout)
+		data, status = fetchPayload(ctx, rawURL)
+		cancel()
+	}
 
 	storedPath := storeCapturedPayload(srcIP, filename, data)
 
