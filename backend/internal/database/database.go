@@ -48,6 +48,12 @@ type Options struct {
 	MigrationTimeout time.Duration
 	// SkipBigintMigration defers the events.id INT -> BIGINT rewrite.
 	SkipBigintMigration bool
+	// NoMigrate is for least-privilege nodes (the decoys): they never run
+	// DDL and only check that the schema is there.
+	NoMigrate bool
+	// DecoyRolePassword, when set on a migrating node, creates or updates
+	// the insert-only DecoyRole the decoy nodes log in with.
+	DecoyRolePassword string
 }
 
 const (
@@ -152,6 +158,14 @@ func ConnectWithOptions(ctx context.Context, connStr string, opts Options) (*DB,
 	}
 
 	db := &DB{Pool: pool, IngestPool: ingest}
+
+	if opts.NoMigrate {
+		if err := checkSchema(ctx, pool); err != nil {
+			db.Close()
+			return nil, err
+		}
+		return db, nil
+	}
 
 	migTimeout := opts.MigrationTimeout
 	if migTimeout <= 0 {

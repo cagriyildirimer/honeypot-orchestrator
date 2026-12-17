@@ -85,7 +85,15 @@ type DefenseSystem struct {
 	// banFn persists an automated ban; replaced in tests.
 	banFn   func(ip string, expires time.Time)
 	syncNow chan struct{}
+
+	// readOnlyPurge: this node may not delete from the blacklist (decoy
+	// role); expired bans are ignored locally and purged by the panel node.
+	readOnlyPurge bool
 }
+
+// SetPurgeExpired controls whether this node deletes expired bans. Decoy
+// nodes run with an insert-only role and leave the purge to the panel.
+func (ds *DefenseSystem) SetPurgeExpired(on bool) { ds.readOnlyPurge = !on }
 
 func NewDefenseSystem(db *database.DB) *DefenseSystem {
 	ds := &DefenseSystem{
@@ -189,8 +197,10 @@ func (ds *DefenseSystem) syncOnce(parent context.Context, fw FirewallSyncer) {
 	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
 
-	if _, err := ds.db.Pool.Exec(ctx, "DELETE FROM blacklist WHERE expires_at IS NOT NULL AND expires_at <= NOW()"); err != nil {
-		log.Printf("[DEFENSE] Failed to purge expired bans: %v\n", err)
+	if !ds.readOnlyPurge {
+		if _, err := ds.db.Pool.Exec(ctx, "DELETE FROM blacklist WHERE expires_at IS NOT NULL AND expires_at <= NOW()"); err != nil {
+			log.Printf("[DEFENSE] Failed to purge expired bans: %v\n", err)
+		}
 	}
 
 	blocked := make(map[string]time.Time)
@@ -207,6 +217,9 @@ func (ds *DefenseSystem) syncOnce(parent context.Context, fw FirewallSyncer) {
 		}
 		var e time.Time
 		if exp != nil {
+			if !exp.After(time.Now()) {
+				continue // expired; the panel node purges it
+			}
 			e = *exp
 		}
 		blocked[ip] = e

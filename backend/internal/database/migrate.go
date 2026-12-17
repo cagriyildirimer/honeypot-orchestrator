@@ -279,6 +279,12 @@ func migrate(ctx context.Context, connCfg *pgx.ConnConfig, opts Options) error {
 			log.Printf("[DB] Migration %s failed, will retry on next start: %v\n", step.name, err)
 		}
 	}
+	if opts.DecoyRolePassword != "" {
+		// Re-applied on every start so grants follow new tables.
+		if err := ensureDecoyRole(ctx, conn, opts.DecoyRolePassword); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

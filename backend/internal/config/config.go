@@ -59,6 +59,12 @@ type DBConfig struct {
 	// SkipBigintMigration defers the events.id INT -> BIGINT rewrite (for
 	// very large tables that need a maintenance window).
 	SkipBigintMigration bool
+	// Migrate is false on least-privilege nodes (decoys), which must not
+	// run DDL (HONEYPOT_DB_MIGRATE=false).
+	Migrate bool
+	// DecoyRolePassword (HONEYPOT_DECOY_DB_PASSWORD) makes a migrating node
+	// create/update the insert-only decoy role.
+	DecoyRolePassword string
 }
 
 type SIEMConfig struct {
@@ -229,6 +235,8 @@ func LoadConfig(configPath string) (*AppConfig, error) {
 		StatementTimeout:    getEnvDuration("HONEYPOT_DB_STATEMENT_TIMEOUT", DefaultDBStatementTimeout),
 		EventRetentionDays:  getEnvIntRange("HONEYPOT_EVENT_RETENTION_DAYS", DefaultEventRetentionDays, 0, maxRetentionDaysSanityLimit),
 		SkipBigintMigration: getEnvBool("HONEYPOT_DB_SKIP_BIGINT_MIGRATION", false),
+		Migrate:             getEnvBool("HONEYPOT_DB_MIGRATE", true),
+		DecoyRolePassword:   os.Getenv("HONEYPOT_DECOY_DB_PASSWORD"),
 	}
 	siemCfg := SIEMConfig{
 		QueueSize: getEnvIntRange("HONEYPOT_SIEM_QUEUE_SIZE", DefaultSIEMQueueSize, 1, 1000000),

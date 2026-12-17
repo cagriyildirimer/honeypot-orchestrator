@@ -14,12 +14,26 @@ FROM nginxinc/nginx-unprivileged:stable-alpine
 
 # Cap worker processes: "auto" would spawn one per host CPU, which can exceed
 # the compose pids_limit on large hosts.
+# The site config is a template rendered at start into /tmp (the root
+# filesystem is read-only), so the redirect knows the published TLS port.
 USER root
-RUN sed -i 's/^worker_processes.*/worker_processes 2;/' /etc/nginx/nginx.conf
+RUN sed -i -e 's/^worker_processes.*/worker_processes 2;/' \
+      -e 's|include /etc/nginx/conf.d/\*.conf;|include /tmp/conf.d/*.conf;|' /etc/nginx/nginx.conf \
+ && grep -q 'include /tmp/conf.d/\*.conf;' /etc/nginx/nginx.conf \
+ && rm -f /etc/nginx/conf.d/default.conf
 USER 101
 
+ENV NGINX_ENVSUBST_OUTPUT_DIR=/tmp/conf.d \
+    NGINX_ENVSUBST_FILTER=^PANEL_ \
+    PANEL_HTTPS_PORT=8443
+
 COPY --from=build /app/dist /usr/share/nginx/html
-COPY nginx.conf /etc/nginx/conf.d/default.conf
-# Port 80 inside the container; compose sets net.ipv4.ip_unprivileged_port_start=0.
-EXPOSE 80
+COPY nginx.conf /etc/nginx/templates/default.conf.template
+# /tmp is an empty tmpfs: create the render target before the envsubst step
+# (20-*) and refuse to start if no site config came out of it, instead of
+# running an nginx that serves nothing.
+COPY --chmod=0755 docker/05-render-dir.sh docker/25-require-site.sh /docker-entrypoint.d/
+# 8443 serves the panel over TLS, 8080 only redirects to it. Both are
+# unprivileged ports, so no sysctl or capability is needed.
+EXPOSE 8080 8443
 CMD ["nginx", "-g", "daemon off;"]

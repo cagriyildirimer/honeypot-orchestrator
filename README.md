@@ -8,8 +8,12 @@ Bu proje gerçek servis, exploit veya saldırı aracı değildir. Amaç kontroll
 
 Proje Docker ile çalışır ve görev odaklı servislere ayrılmıştır:
 
-- **`frontend`**: React tabanlı modern Single Page Application (SPA). Nginx üzerinden sunulur ve kullanıcıya dinamik 3D harita, istatistikler ve analiz sayfaları sunar.
-- **`honeypot-web`**: Go daemon'ını çalıştırır. Standart modda panel API'sini ve HTTP, SSH, FTP, SMB, RDP gibi decoy listener'larını aynı süreçte yönetir. `NET_ADMIN` ve düşük portlar için `NET_BIND_SERVICE` yetkileriyle sınırlandırılmıştır.
+- **`frontend`**: React tabanlı modern Single Page Application (SPA). Nginx üzerinden **yalnızca HTTPS** ile sunulur (standart modda `https://<sunucu>:8443`, LAN modunda `https://<sunucu>`; düz HTTP portu yalnızca yönlendirir). HSTS, CSP ve diğer güvenlik başlıkları açıktır; oturum çerezi `Secure` + `HttpOnly`.
+- **`honeypot-web`**: Yalnızca panel API'si. Saldırganın dokunduğu hiçbir şeyi çalıştırmaz: yetkisiz kullanıcı (65534), sıfır Linux yetkisi, salt-okunur kök dosya sistemi. Şemayı taşıyan (migration) tek düğümdür.
+- **`honeypot-decoys`**: HTTP, SSH, FTP, SMB, RDP gibi decoy listener'ları. Saldırganın konuştuğu tek konteyner olduğu için en az yetkiyle çalışır:
+  - Root olarak başlar, yalnızca volume sahipliğini düzeltir ve hemen uid 65534'e düşer; elinde yalnızca `NET_ADMIN` (iptables) ve `NET_BIND_SERVICE` (1024 altı portlar) kalır.
+  - Postgres'e ayrı `honeypot_decoy` rolüyle bağlanır. Bu rol olay ve TTY kaydı **ekleyebilir** ama okuyamaz, değiştiremez, silemez; panel kullanıcılarını, oturumları, TI önbelleğini göremez; tablo oluşturamaz/silemez. Decoy süreci tamamen ele geçirilse bile kendi izini silemez ve panele sıçrayamaz.
+  - SSH host anahtarları (RSA, ECDSA, Ed25519) `honeypot_state` volume'unda kalıcıdır; yeniden başlatmada değişip geri dönen saldırgana "host key changed" uyarısı vermez.
 - **`honeypot-ti`**: Threat Intelligence (Tehdit İstihbaratı) işçisidir. Belirli aralıklarla veritabanındaki yeni IP adreslerini tarar; AbuseIPDB, GreyNoise, Tor Exit Node ve GeoIP veritabanları üzerinden saldırgan IP'lerini zenginleştirir. API anahtarı yoksa veya sorgu başarısız olursa skor uydurulmaz: Abuse skoru `N/A`, GreyNoise sınıfı `unknown` gösterilir. Sonuçlar 24 saat önbelleklenir; eksik kalan (hata alan ya da sonradan anahtar eklenen) kayıtlar 1 saat sonra yeniden sorgulanır.
 - **`postgres`**: Sistem state'ini, olay (event) loglarını, kullanıcı ayarlarını ve TI önbelleğini saklayan merkezi veritabanı sunucusudur.
 
@@ -65,7 +69,9 @@ Durdurmak için:
 docker compose down
 ```
 
-Tüm sistem verisi Docker volume (`pgdata`) aracılığıyla korunur.
+Panel: `https://<sunucu-ip>:8443/`. `setup.sh` ilk çalıştırmada `certs/` altına kendinden imzalı bir sertifika üretir (tarayıcı bir kez uyarır). Gerçek bir sertifika kullanmak için `certs/panel.crt` ve `certs/panel.key` dosyalarını değiştirip `docker compose restart frontend` çalıştırmanız yeterli.
+
+Tüm sistem verisi Docker volume'ları (`pgdata`, `honeypot_logs`, `honeypot_state`) aracılığıyla korunur.
 
 ## 🌐 Ubuntu LAN Modu (Gerçek Ağda Yayınlama)
 

@@ -102,3 +102,28 @@ func TestReadLineAcceptsCRLFAndCR(t *testing.T) {
 		t.Fatalf("got %q want %q", got, want)
 	}
 }
+
+func TestSSHHostKeysPersist(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("HONEYPOT_STATE_DIR", dir)
+	first, err := sshHostKeys("ssh_persist_test")
+	if err != nil || len(first) != 3 {
+		t.Fatalf("keys: %v %d", err, len(first))
+	}
+	// Simulate a restart: drop the in-process cache and load from disk.
+	hostKeyMu.Lock()
+	delete(hostKeyCache, "ssh_persist_test")
+	hostKeyMu.Unlock()
+	second, err := sshHostKeys("ssh_persist_test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range first {
+		if string(first[i].PublicKey().Marshal()) != string(second[i].PublicKey().Marshal()) {
+			t.Fatalf("key %d changed across restart", i)
+		}
+	}
+	if first[0].PublicKey().Type() != "ssh-rsa" || first[2].PublicKey().Type() != "ssh-ed25519" {
+		t.Fatalf("unexpected key types %s %s", first[0].PublicKey().Type(), first[2].PublicKey().Type())
+	}
+}

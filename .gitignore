@@ -27,3 +27,6 @@ backend/honeypot-daemon.exe
 *.exe
 *.test
 *.prof
+
+# Panel TLS key pair created by setup.sh
+certs/

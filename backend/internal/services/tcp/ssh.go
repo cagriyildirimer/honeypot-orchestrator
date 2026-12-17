@@ -3,8 +3,6 @@ package tcp
 import (
 	"bufio"
 	"context"
-	"crypto/rand"
-	"crypto/rsa"
 	"fmt"
 	"net"
 	"strings"
@@ -84,12 +82,7 @@ func (s *SSHHoneypot) IsRunning() bool {
 }
 
 func (s *SSHHoneypot) Start(ctx context.Context) error {
-	// Dynamically generate RSA key
-	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		return err
-	}
-	signer, err := ssh.NewSignerFromKey(privateKey)
+	signers, err := sshHostKeys(s.baseService.Name())
 	if err != nil {
 		return err
 	}
@@ -118,7 +111,9 @@ func (s *SSHHoneypot) Start(ctx context.Context) error {
 		},
 		ServerVersion: "SSH-2.0-" + version,
 	}
-	config.AddHostKey(signer)
+	for _, signer := range signers {
+		config.AddHostKey(signer)
+	}
 	s.config = config
 
 	return s.baseService.Start(ctx)

@@ -6,6 +6,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
@@ -32,28 +33,47 @@ func main() {
 	if err != nil {
 		log.Fatalf("Failed to load configuration: %v\n", err)
 	}
+
+	// Decoy nodes start as root only to own their volumes, then drop to an
+	// unprivileged user keeping NET_ADMIN and NET_BIND_SERVICE.
+	if spec := os.Getenv("HONEYPOT_RUN_AS"); spec != "" {
+		uid, gid, err := system.ParseUser(spec)
+		if err != nil {
+			log.Fatalf("HONEYPOT_RUN_AS: %v\n", err)
+		}
+		if os.Getenv("XTABLES_LOCKFILE") == "" {
+			_ = os.Setenv("XTABLES_LOCKFILE", "/tmp/xtables.lock")
+		}
+		if os.Geteuid() == 0 {
+			system.ChownTree(uid, gid, filepath.Dir(appCfg.Logging.Path), os.Getenv("HONEYPOT_STATE_DIR"))
+		}
+		if err := system.DropPrivileges(uid, gid, system.DecoyCapabilities); err != nil {
+			log.Fatalf("Dropping privileges failed: %v\n", err)
+		}
+		log.Printf("Running as uid %d gid %d (kept NET_ADMIN, NET_BIND_SERVICE).\n", os.Getuid(), os.Getgid())
+	}
 	log.Printf("Configuration loaded successfully. Active profile: %s\n", appCfg.Profile)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	db, err := database.Connect(ctx, appCfg.DBURL)
+	db, err := connectDB(appCfg)
 	if err != nil {
 		log.Fatalf("Database connection failed: %v\n", err)
 	}
 	defer db.Close()
 	log.Println("Database connection established.")
 
-	// Initialize default admin user if not present
-	if _, err := db.GetUser(context.Background(), appCfg.Auth.Username); err != nil {
-		hashed, err := web.HashPassword(appCfg.Auth.Password)
-		if err == nil {
-			_ = db.SaveUser(context.Background(), appCfg.Auth.Username, hashed, "admin")
-			log.Printf("Default admin user '%s' pre-created in database.\n", appCfg.Auth.Username)
+	// Only the panel node manages users; decoy nodes cannot even read them.
+	if appCfg.Web.Enabled {
+		if _, err := db.GetUser(context.Background(), appCfg.Auth.Username); err != nil {
+			hashed, err := web.HashPassword(appCfg.Auth.Password)
+			if err == nil {
+				_ = db.SaveUser(context.Background(), appCfg.Auth.Username, hashed, "admin")
+				log.Printf("Default admin user '%s' pre-created in database.\n", appCfg.Auth.Username)
+			}
 		}
 	}
 
 	defenseSys := defense.NewDefenseSystem(db)
+	defenseSys.SetPurgeExpired(appCfg.DB.Migrate)
 	siemForwarder := siem.NewForwarder(db)
 	siemForwarder.Sync(context.Background())
 
@@ -119,4 +139,38 @@ func main() {
 	})
 
 	log.Println("Honeypot shutdown complete.")
+}
+
+// connectDB opens the database with the configured options. A node that
+// does not migrate (the decoys) waits for the panel node to create the
+// schema and its role, instead of failing on first boot.
+func connectDB(appCfg *config.AppConfig) (*database.DB, error) {
+	opts := database.DefaultOptions()
+	if appCfg.DB.MaxConns > 0 {
+		opts.MaxConns = int32(appCfg.DB.MaxConns)
+	}
+	if appCfg.DB.IngestMaxConns > 0 {
+		opts.IngestMaxConns = int32(appCfg.DB.IngestMaxConns)
+	}
+	opts.StatementTimeout = appCfg.DB.StatementTimeout
+	opts.SkipBigintMigration = appCfg.DB.SkipBigintMigration
+	opts.NoMigrate = !appCfg.DB.Migrate
+	if appCfg.DB.Migrate {
+		opts.DecoyRolePassword = appCfg.DB.DecoyRolePassword
+	}
+
+	deadline := time.Now().Add(10 * time.Second)
+	if opts.NoMigrate {
+		deadline = time.Now().Add(5 * time.Minute)
+	}
+	for {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		db, err := database.ConnectWithOptions(ctx, appCfg.DBURL, opts)
+		cancel()
+		if err == nil || time.Now().After(deadline) {
+			return db, err
+		}
+		log.Printf("Database not ready, retrying: %v\n", err)
+		time.Sleep(3 * time.Second)
+	}
 }

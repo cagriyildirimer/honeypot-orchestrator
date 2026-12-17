@@ -142,12 +142,51 @@ if ! [[ "$(env_get POSTGRES_PASSWORD)" =~ ^[A-Za-z0-9]+$ ]]; then
   echo "  Uyarı: POSTGRES_PASSWORD yalnızca harf/rakam içermeli (DB URL'sine gömülüyor)." >&2
 fi
 
+# Decoy konteynerinin DB şifresi. Decoy'lar Postgres'e yalnızca-ekleme yetkili
+# honeypot_decoy rolüyle bağlanır; rolü panel her açılışta bu şifreyle günceller.
+if env_set_if_empty HONEYPOT_DECOY_DB_PASSWORD "$(gen_alnum 40)"; then
+  echo "✓ HONEYPOT_DECOY_DB_PASSWORD rastgele üretildi (decoy'ların yalnızca-ekleme DB rolü)."
+else
+  echo "✓ HONEYPOT_DECOY_DB_PASSWORD mevcut, korunuyor."
+fi
+
 # HONEYPOT_SECRET_KEY: 32 bayt hex. Not: backend henüz bu değişkeni okumuyor
 # (CSRF HMAC imzası için ayrılmış). Mevcut değer (eski Fernet biçimi dahil) korunur.
 if env_set_if_empty HONEYPOT_SECRET_KEY "$(gen_hex 32)"; then
   echo "✓ HONEYPOT_SECRET_KEY üretildi (32 bayt, hex)."
 else
   echo "✓ HONEYPOT_SECRET_KEY mevcut, korunuyor."
+fi
+
+# Panel TLS sertifikası: yoksa kendinden imzalı bir çift üretilir. Gerçek bir
+# sertifikayı certs/panel.crt ve certs/panel.key olarak koymanız yeterli.
+CERT_DIR="certs"
+if [[ -s "$CERT_DIR/panel.crt" && -s "$CERT_DIR/panel.key" ]]; then
+  echo "✓ Panel TLS sertifikası mevcut, korunuyor ($CERT_DIR/)."
+elif ! command -v openssl >/dev/null 2>&1; then
+  echo "  Uyarı: openssl bulunamadı; $CERT_DIR/panel.crt ve panel.key dosyalarını elle koyun, yoksa panel açılmaz." >&2
+else
+  mkdir -p "$CERT_DIR"
+  SAN="DNS:localhost,IP:127.0.0.1"
+  [[ -n "$(hostname 2>/dev/null)" ]] && SAN+=",DNS:$(hostname)"
+  for ip in $(hostname -I 2>/dev/null); do
+    [[ "$ip" =~ ^[0-9.]+$ ]] && SAN+=",IP:$ip"
+  done
+  LAN_IP_FOR_CERT="$(env_get HONEYPOT_LAN_IP)"
+  [[ "$LAN_IP_FOR_CERT" =~ ^[0-9.]+$ ]] && SAN+=",IP:$LAN_IP_FOR_CERT"
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 825 \
+    -subj "/CN=honeypot-panel" -addext "subjectAltName=$SAN" \
+    -keyout "$CERT_DIR/panel.key" -out "$CERT_DIR/panel.crt" >/dev/null 2>&1
+  chmod 755 "$CERT_DIR"
+  chmod 644 "$CERT_DIR/panel.crt"
+  # nginx konteynerde uid 101 olarak çalışır ve anahtarı okuyabilmelidir.
+  if [[ "$(id -u)" == "0" ]]; then
+    chown 101:101 "$CERT_DIR/panel.key" && chmod 600 "$CERT_DIR/panel.key"
+  else
+    chmod 644 "$CERT_DIR/panel.key"
+    echo "  Not: root olmadan çalıştırıldığı için panel.key 644 izinli; 'sudo chown 101:101 $CERT_DIR/panel.key && sudo chmod 600 $CERT_DIR/panel.key' önerilir."
+  fi
+  echo "✓ Kendinden imzalı panel TLS sertifikası üretildi ($SAN)."
 fi
 
 # ---------------------------------------------------------------------------
@@ -261,6 +300,7 @@ echo "  HONEYPOT_LAN_IP          = $(env_get HONEYPOT_LAN_IP)"
 echo "  HONEYPOT_AUTH_USERNAME   = $(env_get HONEYPOT_AUTH_USERNAME)"
 echo "  HONEYPOT_AUTH_PASSWORD   = $(mask "$(env_get HONEYPOT_AUTH_PASSWORD)")"
 echo "  POSTGRES_PASSWORD        = $(mask "$(env_get POSTGRES_PASSWORD)")"
+echo "  HONEYPOT_DECOY_DB_PASSWORD = $(mask "$(env_get HONEYPOT_DECOY_DB_PASSWORD)")"
 echo "  HONEYPOT_SECRET_KEY      = $(mask "$(env_get HONEYPOT_SECRET_KEY)")"
 echo "  HONEYPOT_TI_ABUSEIPDB_KEY= $(mask "$(env_get HONEYPOT_TI_ABUSEIPDB_KEY)")"
 echo "  HONEYPOT_TI_GREYNOISE_KEY= $(mask "$(env_get HONEYPOT_TI_GREYNOISE_KEY)")"
@@ -276,6 +316,13 @@ if [[ -n "$GENERATED_ADMIN_PASSWORD" ]]; then
   echo "---------------------------------------------"
 fi
 unset GENERATED_ADMIN_PASSWORD
+echo ""
+if [[ "$INSTALL_TYPE" == "2" ]]; then
+  echo "Panel adresi: https://<sunucu-ip>/ (HTTP 80 yalnızca HTTPS'e yönlendirir)"
+else
+  echo "Panel adresi: https://<sunucu-ip>:8443/ (8000 yalnızca HTTPS'e yönlendirir)"
+fi
+echo "Kendinden imzalı sertifika kullanılıyorsa tarayıcı bir kez uyarı gösterir."
 echo ""
 
 read -r -p "Honeypot sistemini şimdi başlatmak ister misiniz? [y/N]: " START_NOW

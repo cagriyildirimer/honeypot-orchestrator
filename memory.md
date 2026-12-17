@@ -1,5 +1,29 @@
 # Honeypot Orchestrator - Memory & Next Steps
 
+## 2026-12-17 — F adımı (izolasyon, en az yetki, TLS)
+
+- Standart modda da panel ve decoy ayrıldı:
+  - `honeypot-web`: yalnızca panel API'si; uid 65534, sıfır yetki, salt-okunur kök FS.
+  - `honeypot-decoys`: decoy'lar. Root başlar, volume'ları devralır (`ChownTree`), sonra `system.DropPrivileges` ile uid 65534'e düşer. Yalnızca NET_ADMIN ve NET_BIND_SERVICE kalır (ambient, iptables alt süreçleri de alır).
+  - LAN compose'u da aynı modele geçti.
+- DB rolü `honeypot_decoy` (`database/roles.go`), panel her açılışta migration sonunda oluşturup günceller (`HONEYPOT_DECOY_DB_PASSWORD`):
+  - events ve tty_recordings: yalnızca INSERT, okuma yalnızca `id` sütunu (RETURNING için).
+  - blacklist: SELECT, INSERT, UPDATE (otomatik ban); DELETE yok. Süresi dolan banları panel siliyor, decoy yok sayıyor.
+  - system_settings: RLS ile her satırı okuyabilir; yalnızca `orchestrator_running`, `orchestrator_state`, `breadcrumb_seed` ekleyebilir; yalnızca `orchestrator_running` güncelleyebilir.
+  - users, sessions, audit_logs, threat_intel_cache: erişim yok. DDL yok.
+  - Decoy düğümü `HONEYPOT_DB_MIGRATE=false` ile şemayı taşımıyor, panelin şemayı kurmasını 5 dakikaya kadar bekliyor.
+- SSH host anahtarları kalıcı: `tcp/hostkeys.go`, `HONEYPOT_STATE_DIR/ssh` altında RSA 3072, ECDSA P-256 ve Ed25519 (OpenSSH gibi üçü). `honeypot_state` volume'u.
+- Panel TLS: nginx 8443 TLS (1.2/1.3), düz port yalnızca yönlendiriyor. HSTS, CSP, X-Frame-Options, nosniff ve Referrer-Policy açık; çerez Secure.
+  - nginx config bir şablon (`PANEL_HTTPS_PORT`), /tmp'ye render ediliyor; render olmazsa konteyner başlamıyor.
+  - `setup.sh` kendinden imzalı sertifika (`certs/`) ve decoy DB şifresini üretiyor; `update.sh` ikisini de şart koşuyor.
+  - Google Fonts içe aktarması kaldırıldı: panel dışarıya istek atmıyor, sistem fontları kullanılıyor.
+- Gerçek Docker ile doğrulandı (izole `ftest` projesi):
+  - Decoy uid 65534, CapEff yalnızca 0x1400, NoNewPrivs 1; iptables mangle ve ban kuralları root olmadan uygulandı.
+  - Rol: olay silme, kullanıcı okuma, DDL ve izinsiz ayar yazma reddedildi.
+  - SSH oturumu, komutları ve TTY kaydı DB'ye düştü; host key restart sonrası aynı kaldı.
+  - Eski sürümden kalan root sahipli volume dosyaları devralındı.
+- Açık kalan: egress filtresi (decoy'un dışarı bağlantısı), payload disk kotası ve wget/curl hız sınırı Faz 2'de duruyor.
+
 ## 2026-12-17 — D adımı (bot/insan sınıflandırması)
 
 - `web/classify.go`: IP başına puan, sınıf (human, likely_human, unknown, bot, scanner) ve gerekçeler.
