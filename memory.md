@@ -1,5 +1,12 @@
 # Honeypot Orchestrator - Memory & Next Steps
 
+## 2026-12-17 — C adımı (saldırgan sayfası)
+
+- Panelde yeni "Attackers" sayfası (`/attackers`, `/attackers/<ip>`): liste (pencere/sıralama/IP filtresi), profil (MITRE ATT&CK özeti, TI, SSH istemcileri/HASSH, şifreler, oturumlar → oynatıcı, tüm servislerde zaman çizelgesi).
+- MITRE etiketleme `frontend/src/lib/mitre.js` (komut ve olay kuralları, testli).
+- Saldırgan sorguları panelin kendi `web`/`orchestrator` olaylarını hariç tutuyor.
+- Kayıtta görülen inandırıcılık açıkları (sıradaki iş): taklit shell `&&`/`;` zincirlerini anlamıyor (`cd` argümanı sanıyor, prompt bozuluyor), `echo` yok.
+
 ## 2026-12-17 — B adımı (TTY kaydı ve oynatma)
 
 - SSH shell/exec ve Telnet oturumları asciicast v2 olarak `tty_recordings` tablosuna (gzip, oturum başına ≤1 MiB) kaydediliyor; tuş vuruşları, silinen tuşlar ve pencere boyutu dahil.
