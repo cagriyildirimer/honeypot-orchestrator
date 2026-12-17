@@ -9,17 +9,26 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 	"honeypot-orchestrator/backend/internal/defense"
-	"honeypot-orchestrator/backend/internal/services"
 	"honeypot-orchestrator/backend/internal/logger"
 	"honeypot-orchestrator/backend/internal/profiles"
+	"honeypot-orchestrator/backend/internal/services"
+)
+
+const (
+	sshHandshakeTimeout = 30 * time.Second
+	sshIdleTimeout      = 300 * time.Second
+	sshMaxSession       = time.Hour
+	sshMaxChannels      = 4
 )
 
 type SSHHoneypot struct {
 	baseService    *services.BaseTCPService
-	profile        *profiles.HoneypotProfile
+	profile        services.ProfileHolder
 	config         *ssh.ServerConfig
 	attempts       map[string]int
 	attemptsMu     sync.Mutex
@@ -36,10 +45,10 @@ func NewSSHHoneypot(
 	initialProfile *profiles.HoneypotProfile,
 ) *SSHHoneypot {
 	s := &SSHHoneypot{
-		profile:      initialProfile,
 		attempts:     make(map[string]int),
 		virtualFiles: make(map[string]map[string][]byte),
 	}
+	s.profile.Store(initialProfile)
 
 	s.baseService = services.NewBaseTCPService(name, host, port, el, ds, s.handleRawConn)
 	return s
@@ -88,7 +97,7 @@ func (s *SSHHoneypot) Start(ctx context.Context) error {
 		return err
 	}
 
-	bannerStr := s.profile.SSH.Banner
+	bannerStr := s.profile.Load().SSH.Banner
 	version := "OpenSSH_8.9p1 Ubuntu-3"
 	if strings.HasPrefix(bannerStr, "SSH-2.0-") {
 		version = strings.TrimSpace(bannerStr[8:])
@@ -108,7 +117,7 @@ func (s *SSHHoneypot) Start(ctx context.Context) error {
 			s.baseService.LogEvent("login_attempt", map[string]interface{}{
 				"src_ip":   srcIP,
 				"src_port": 0,
-				"profile":  s.profile.Name,
+				"profile":  s.profile.Load().Name,
 				"username": conn.User(),
 				"password": passStr,
 				"summary":  fmt.Sprintf("SSH Login attempted for username='%s' password='%s' (Access Denied)", conn.User(), passStr),
@@ -138,7 +147,7 @@ func (s *SSHHoneypot) Proto() string {
 }
 
 func (s *SSHHoneypot) SetProfile(prof *profiles.HoneypotProfile) {
-	s.profile = prof
+	s.profile.Store(prof)
 }
 
 func (s *SSHHoneypot) handleRawConn(ctx context.Context, conn net.Conn) error {
@@ -151,7 +160,12 @@ func (s *SSHHoneypot) handleRawConn(ctx context.Context, conn net.Conn) error {
 		"src_port": srcPort,
 	})
 
-	sshConn, chans, reqs, err := ssh.NewServerConn(conn, s.config)
+	// D-13: a client that never finishes the handshake must not hold the
+	// socket forever. After authentication the same wrapper enforces an
+	// idle timeout and a maximum session length.
+	start := time.Now()
+	dc := newDeadlineConn(conn, sshIdleTimeout, start.Add(sshHandshakeTimeout))
+	sshConn, chans, reqs, err := ssh.NewServerConn(dc, s.config)
 	if err != nil {
 		s.baseService.LogEvent("client_disconnected", map[string]interface{}{
 			"src_ip":   srcIP,
@@ -159,37 +173,53 @@ func (s *SSHHoneypot) handleRawConn(ctx context.Context, conn net.Conn) error {
 		})
 		return err
 	}
+	dc.setAbsolute(start.Add(sshMaxSession))
+	defer sshConn.Close()
 
 	s.baseService.LogEvent("login_success", map[string]interface{}{
 		"src_ip":   srcIP,
 		"src_port": srcPort,
-		"profile":  s.profile.Name,
+		"profile":  s.profile.Load().Name,
 		"username": sshConn.User(),
 		"summary":  fmt.Sprintf("SSH Authentication succeeded for user '%s'", sshConn.User()),
 	})
 
 	go ssh.DiscardRequests(reqs)
 
+	var openChannels atomic.Int32
 	for newChan := range chans {
 		if newChan.ChannelType() != "session" {
 			newChan.Reject(ssh.UnknownChannelType, "unknown channel type")
 			continue
 		}
+		if openChannels.Add(1) > sshMaxChannels {
+			openChannels.Add(-1)
+			newChan.Reject(ssh.ResourceShortage, "too many open channels")
+			continue
+		}
 
 		channel, requests, err := newChan.Accept()
 		if err != nil {
+			openChannels.Add(-1)
 			continue
 		}
 
 		go func(ch ssh.Channel, reqs <-chan *ssh.Request) {
+			defer openChannels.Add(-1)
+			shellStarted := false
 			for req := range reqs {
 				ok := false
 				switch req.Type {
-				case "pty-req", "shell":
+				case "pty-req":
 					ok = true
+				case "shell":
+					// Only one shell per channel; a second one would
+					// race the first for the same input stream.
+					ok = !shellStarted
 				}
 				req.Reply(ok, nil)
-				if req.Type == "shell" {
+				if req.Type == "shell" && ok {
+					shellStarted = true
 					go s.handleSession(ch, sshConn.User(), srcIP, srcPort)
 				}
 			}
@@ -202,7 +232,7 @@ func (s *SSHHoneypot) handleRawConn(ctx context.Context, conn net.Conn) error {
 func (s *SSHHoneypot) handleSession(channel ssh.Channel, username string, srcIP string, srcPort int) {
 	defer channel.Close()
 
-	isWindows := strings.Contains(s.profile.Name, "windows")
+	isWindows := strings.Contains(s.profile.Load().Name, "windows")
 
 	var welcome string
 	if isWindows {
@@ -249,7 +279,7 @@ func (s *SSHHoneypot) handleSession(channel ssh.Channel, username string, srcIP 
 		s.baseService.LogEvent("ssh_command", map[string]interface{}{
 			"src_ip":   srcIP,
 			"src_port": srcPort,
-			"profile":  s.profile.Name,
+			"profile":  s.profile.Load().Name,
 			"username": username,
 			"command":  cmd,
 			"summary":  fmt.Sprintf("SSH command executed by '%s': %s", username, cmd),
@@ -274,6 +304,9 @@ func (s *SSHHoneypot) handleSession(channel ssh.Channel, username string, srcIP 
 	}
 }
 
+// readLine reads one interactive line with echo. At most maxLineLen bytes
+// are kept; further input up to the newline is consumed but neither stored
+// nor echoed (D-13).
 func readLine(reader *bufio.Reader, channel ssh.Channel) ([]byte, error) {
 	var line []byte
 	for {
@@ -293,6 +326,9 @@ func readLine(reader *bufio.Reader, channel ssh.Channel) ([]byte, error) {
 				line = line[:len(line)-1]
 				_, _ = channel.Write([]byte{8, ' ', 8})
 			}
+			continue
+		}
+		if len(line) >= maxLineLen {
 			continue
 		}
 		line = append(line, b)
@@ -401,7 +437,7 @@ func (s *SSHHoneypot) executeMockCommand(channel ssh.Channel, baseCmd, arg, user
 			return GetMockFileContent(arg)
 		case "wget", "curl":
 			return runDownloadCommand(channel, baseCmd, arg, srcIP,
-				map[string]interface{}{"src_ip": srcIP, "src_port": srcPort, "profile": s.profile.Name, "username": username},
+				map[string]interface{}{"src_ip": srcIP, "src_port": srcPort, "profile": s.profile.Load().Name, "username": username},
 				s.baseService.LogEvent,
 				func(name string, content []byte) { s.addVirtualFile(srcIP, name, content) })
 		case "ifconfig", "ip":
@@ -418,8 +454,6 @@ func (s *SSHHoneypot) executeMockCommand(channel ssh.Channel, baseCmd, arg, user
 		}
 	}
 }
-
-
 
 func init() {
 	services.Registry["ssh"] = func(name, host string, port int, el *logger.EventLogger, ds *defense.DefenseSystem, prof *profiles.HoneypotProfile) services.HoneypotService {

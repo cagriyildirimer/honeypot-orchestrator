@@ -1,17 +1,17 @@
 package tcp
 
 import (
-	"honeypot-orchestrator/backend/internal/profiles"
 	"bytes"
 	"context"
 	"fmt"
+	"honeypot-orchestrator/backend/internal/profiles"
 	"io"
 	"net"
 	"time"
 
 	"honeypot-orchestrator/backend/internal/defense"
-	"honeypot-orchestrator/backend/internal/services"
 	"honeypot-orchestrator/backend/internal/logger"
+	"honeypot-orchestrator/backend/internal/services"
 )
 
 type RDPHoneypot struct {

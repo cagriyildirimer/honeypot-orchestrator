@@ -10,14 +10,14 @@ import (
 	"time"
 
 	"honeypot-orchestrator/backend/internal/defense"
-	"honeypot-orchestrator/backend/internal/services"
 	"honeypot-orchestrator/backend/internal/logger"
 	"honeypot-orchestrator/backend/internal/profiles"
+	"honeypot-orchestrator/backend/internal/services"
 )
 
 type TelnetHoneypot struct {
 	baseService    *services.BaseTCPService
-	profile        *profiles.HoneypotProfile
+	profile        services.ProfileHolder
 	attempts       map[string]int
 	attemptsMu     sync.Mutex
 	virtualFiles   map[string]map[string][]byte // maps srcIP -> (filename -> content)
@@ -33,10 +33,10 @@ func NewTelnetHoneypot(
 	initialProfile *profiles.HoneypotProfile,
 ) *TelnetHoneypot {
 	t := &TelnetHoneypot{
-		profile:      initialProfile,
 		attempts:     make(map[string]int),
 		virtualFiles: make(map[string]map[string][]byte),
 	}
+	t.profile.Store(initialProfile)
 
 	t.baseService = services.NewBaseTCPService(name, host, port, el, ds, t.handleClient)
 	return t
@@ -87,7 +87,7 @@ func (t *TelnetHoneypot) Stop() error {
 }
 
 func (t *TelnetHoneypot) SetProfile(prof *profiles.HoneypotProfile) {
-	t.profile = prof
+	t.profile.Store(prof)
 }
 
 func (t *TelnetHoneypot) handleClient(ctx context.Context, conn net.Conn) error {
@@ -105,7 +105,7 @@ func (t *TelnetHoneypot) handleClient(ctx context.Context, conn net.Conn) error 
 	})
 
 	reader := bufio.NewReader(conn)
-	telnetProf := t.profile.Telnet
+	telnetProf := t.profile.Load().Telnet
 
 	conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 	if _, err := conn.Write([]byte(telnetProf.Banner)); err != nil {
@@ -113,7 +113,7 @@ func (t *TelnetHoneypot) handleClient(ctx context.Context, conn net.Conn) error 
 	}
 
 	conn.SetReadDeadline(time.Now().Add(10 * time.Second))
-	usernameLine, err := reader.ReadString('\n')
+	usernameLine, err := readLimitedLine(reader, maxLineLen)
 	if err != nil {
 		return err
 	}
@@ -125,7 +125,7 @@ func (t *TelnetHoneypot) handleClient(ctx context.Context, conn net.Conn) error 
 	}
 
 	conn.SetReadDeadline(time.Now().Add(10 * time.Second))
-	passwordLine, err := reader.ReadString('\n')
+	passwordLine, err := readLimitedLine(reader, maxLineLen)
 	if err != nil {
 		return err
 	}
@@ -139,7 +139,7 @@ func (t *TelnetHoneypot) handleClient(ctx context.Context, conn net.Conn) error 
 	t.baseService.LogEvent("login_attempt", map[string]interface{}{
 		"src_ip":   srcIP,
 		"src_port": srcPort,
-		"profile":  t.profile.Name,
+		"profile":  t.profile.Load().Name,
 		"username": username,
 		"password": password,
 		"summary":  fmt.Sprintf("Telnet login attempt for %s (attempt %d)", username, count),
@@ -149,7 +149,7 @@ func (t *TelnetHoneypot) handleClient(ctx context.Context, conn net.Conn) error 
 		t.baseService.LogEvent("login_success", map[string]interface{}{
 			"src_ip":   srcIP,
 			"src_port": srcPort,
-			"profile":  t.profile.Name,
+			"profile":  t.profile.Load().Name,
 			"username": username,
 			"summary":  fmt.Sprintf("Telnet Authentication succeeded for user '%s'", username),
 		})
@@ -167,7 +167,7 @@ func (t *TelnetHoneypot) handleClient(ctx context.Context, conn net.Conn) error 
 }
 
 func (t *TelnetHoneypot) runTelnetShell(conn net.Conn, reader *bufio.Reader, username string, srcIP string, srcPort int) {
-	isWindows := strings.Contains(t.profile.Name, "windows")
+	isWindows := strings.Contains(t.profile.Load().Name, "windows")
 
 	var welcome string
 	if isWindows {
@@ -202,7 +202,7 @@ func (t *TelnetHoneypot) runTelnetShell(conn net.Conn, reader *bufio.Reader, use
 		_, _ = conn.Write([]byte(prompt))
 
 		conn.SetReadDeadline(time.Now().Add(300 * time.Second))
-		line, err := reader.ReadString('\n')
+		line, err := readLimitedLine(reader, maxLineLen)
 		if err != nil {
 			break
 		}
@@ -215,7 +215,7 @@ func (t *TelnetHoneypot) runTelnetShell(conn net.Conn, reader *bufio.Reader, use
 		t.baseService.LogEvent("telnet_command", map[string]interface{}{
 			"src_ip":   srcIP,
 			"src_port": srcPort,
-			"profile":  t.profile.Name,
+			"profile":  t.profile.Load().Name,
 			"username": username,
 			"command":  cmd,
 			"summary":  fmt.Sprintf("Telnet command executed by '%s': %s", username, cmd),
@@ -334,7 +334,7 @@ func (t *TelnetHoneypot) executeMockCommand(conn net.Conn, baseCmd, arg, usernam
 			return GetMockFileContent(arg)
 		case "wget", "curl":
 			return runDownloadCommand(conn, baseCmd, arg, srcIP,
-				map[string]interface{}{"src_ip": srcIP, "src_port": srcPort, "profile": t.profile.Name, "username": username},
+				map[string]interface{}{"src_ip": srcIP, "src_port": srcPort, "profile": t.profile.Load().Name, "username": username},
 				t.baseService.LogEvent,
 				func(name string, content []byte) { t.addVirtualFile(srcIP, name, content) })
 		case "ifconfig", "ip":

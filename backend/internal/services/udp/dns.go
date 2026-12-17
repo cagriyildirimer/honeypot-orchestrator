@@ -56,6 +56,12 @@ func (d *DNSHoneypot) handleDatagram(ctx context.Context, data []byte, srcAddr *
 	srcIP := srcAddr.IP.String()
 	srcPort := srcAddr.Port
 
+	// Never answer responses (QR=1) or truncated headers: a spoofed source
+	// could otherwise bounce packets between two reflectors (D-53).
+	if len(data) < 12 || data[2]&0x80 != 0 {
+		return nil, nil
+	}
+
 	query := parseDNSQuery(data)
 
 	d.baseService.LogEvent("dns_query", map[string]interface{}{

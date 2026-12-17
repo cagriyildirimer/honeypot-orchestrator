@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -23,7 +24,7 @@ import (
 
 type HTTPHoneypot struct {
 	baseService *services.BaseTCPService
-	profile     *profiles.HoneypotProfile
+	profile     services.ProfileHolder
 }
 
 func NewHTTPHoneypot(
@@ -34,9 +35,8 @@ func NewHTTPHoneypot(
 	ds *defense.DefenseSystem,
 	initialProfile *profiles.HoneypotProfile,
 ) *HTTPHoneypot {
-	h := &HTTPHoneypot{
-		profile: initialProfile,
-	}
+	h := &HTTPHoneypot{}
+	h.profile.Store(initialProfile)
 
 	h.baseService = services.NewBaseTCPService(name, host, port, el, ds, h.handleClient)
 	return h
@@ -67,7 +67,7 @@ func (h *HTTPHoneypot) Stop() error {
 }
 
 func (h *HTTPHoneypot) SetProfile(prof *profiles.HoneypotProfile) {
-	h.profile = prof
+	h.profile.Store(prof)
 }
 
 func (h *HTTPHoneypot) handleClient(ctx context.Context, conn net.Conn) error {
@@ -79,14 +79,19 @@ func (h *HTTPHoneypot) handleClient(ctx context.Context, conn net.Conn) error {
 	srcIP := tcpAddr.IP.String()
 	srcPort := tcpAddr.Port
 
-	reader := bufio.NewReader(conn)
+	reader := bufio.NewReaderSize(conn, 4096)
 
-	conn.SetReadDeadline(time.Now().Add(10 * time.Second))
-	requestLine, err := reader.ReadString('\n')
+	// D-21: one absolute deadline for the request line and all headers, so
+	// a client trickling a header every few seconds cannot hold the socket.
+	conn.SetReadDeadline(time.Now().Add(httpHeaderTimeout))
+	requestLine, headers, err := readHTTPHead(reader)
 	if err != nil {
+		if errors.Is(err, errHTTPHeaderTooLarge) {
+			conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+			_, _ = conn.Write([]byte(httpHeaderTooLargeResponse))
+		}
 		return err
 	}
-	requestLine = strings.TrimSpace(requestLine)
 
 	parts := strings.Split(requestLine, " ")
 	method := "GET"
@@ -94,23 +99,6 @@ func (h *HTTPHoneypot) handleClient(ctx context.Context, conn net.Conn) error {
 	if len(parts) >= 2 {
 		method = strings.ToUpper(parts[0])
 		path = parts[1]
-	}
-
-	headers := make(map[string]string)
-	for {
-		conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-		line, err := reader.ReadString('\n')
-		if err != nil {
-			return err
-		}
-		line = strings.TrimSpace(line)
-		if line == "" {
-			break
-		}
-		headerParts := strings.SplitN(line, ":", 2)
-		if len(headerParts) == 2 {
-			headers[strings.ToLower(strings.TrimSpace(headerParts[0]))] = strings.TrimSpace(headerParts[1])
-		}
 	}
 
 	var body []byte
@@ -130,7 +118,7 @@ func (h *HTTPHoneypot) handleClient(ctx context.Context, conn net.Conn) error {
 		}
 	}
 
-const fortigateLoginHTML = `<!DOCTYPE html>
+	const fortigateLoginHTML = `<!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
@@ -373,8 +361,17 @@ const fortigateLoginHTML = `<!DOCTYPE html>
 		}
 	}
 
-	decodedPayload, _ := url.QueryUnescape(rawPayload)
-	lowerPayload := strings.ToLower(decodedPayload)
+	// D-22: a single malformed escape must not blank the detection input.
+	// Scan the raw text and the tolerant (up to double) decoded form.
+	decodedPayload := tolerantUnescape(rawPayload)
+	if again := tolerantUnescape(decodedPayload); again != decodedPayload {
+		decodedPayload = again
+	}
+	scanText := decodedPayload
+	if decodedPayload != rawPayload {
+		scanText = rawPayload + " " + decodedPayload
+	}
+	lowerPayload := strings.ToLower(scanText)
 	lowerUA := strings.ToLower(userAgent)
 	cleanPath := strings.Split(path, "?")[0]
 
@@ -439,18 +436,7 @@ const fortigateLoginHTML = `<!DOCTYPE html>
 		hasher.Write(payloadBytes)
 		sha256Sum := hex.EncodeToString(hasher.Sum(nil))
 		// Extract download URL dynamically
-		downloadURL := ""
-		for _, scheme := range []string{"http://", "https://", "ftp://", "tftp://"} {
-			if idx := strings.Index(lowerPayload, scheme); idx != -1 {
-				endIdx := strings.IndexAny(lowerPayload[idx:], " ;'\">\n\r\t")
-				if endIdx != -1 {
-					downloadURL = decodedPayload[idx : idx+endIdx]
-				} else {
-					downloadURL = decodedPayload[idx:]
-				}
-				break
-			}
-		}
+		downloadURL := extractDownloadURL(decodedPayload)
 
 		// Derive dynamic filename based on path, download URL, and payload type
 		dynamicFilename := deriveDynamicPayloadFilename(cleanPath, payloadBytes, lowerPayload, downloadURL)
@@ -460,7 +446,7 @@ const fortigateLoginHTML = `<!DOCTYPE html>
 		h.baseService.LogEvent("captured_payload", map[string]interface{}{
 			"src_ip":       srcIP,
 			"src_port":     srcPort,
-			"profile":      h.profile.Name,
+			"profile":      h.profile.Load().Name,
 			"filename":     dynamicFilename,
 			"file_size":    len(payloadBytes),
 			"sha256":       sha256Sum,
@@ -539,6 +525,130 @@ const fortigateLoginHTML = `<!DOCTYPE html>
 	conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 	_, err = conn.Write(responseBody.Bytes())
 	return err
+}
+
+const (
+	httpHeaderTimeout  = 10 * time.Second
+	httpMaxHeaderBytes = 16 * 1024
+	httpMaxHeaders     = 100
+	httpMaxLineLen     = 8 * 1024
+
+	httpHeaderTooLargeResponse = "HTTP/1.1 400 Bad Request\r\nServer: FortiGate\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+)
+
+var errHTTPHeaderTooLarge = errors.New("HTTP request header too large")
+
+// readHTTPHead reads the request line and headers. The caller sets one
+// deadline for the whole head; here the size (16 KiB total, 8 KiB per line)
+// and the header count (100) are bounded (D-21).
+func readHTTPHead(reader *bufio.Reader) (string, map[string]string, error) {
+	total := 0
+	readLine := func() (string, error) {
+		line, err := readLimitedLine(reader, httpMaxLineLen+1)
+		if err != nil {
+			if errors.Is(err, errLineTooLong) {
+				return "", errHTTPHeaderTooLarge
+			}
+			return "", err
+		}
+		total += len(line)
+		if len(line) > httpMaxLineLen || total > httpMaxHeaderBytes {
+			return "", errHTTPHeaderTooLarge
+		}
+		return strings.TrimSpace(line), nil
+	}
+
+	requestLine, err := readLine()
+	if err != nil {
+		return "", nil, err
+	}
+
+	headers := make(map[string]string)
+	count := 0
+	for {
+		line, err := readLine()
+		if err != nil {
+			return "", nil, err
+		}
+		if line == "" {
+			break
+		}
+		count++
+		if count > httpMaxHeaders {
+			return "", nil, errHTTPHeaderTooLarge
+		}
+		headerParts := strings.SplitN(line, ":", 2)
+		if len(headerParts) == 2 {
+			headers[strings.ToLower(strings.TrimSpace(headerParts[0]))] = strings.TrimSpace(headerParts[1])
+		}
+	}
+	return requestLine, headers, nil
+}
+
+// tolerantUnescape decodes like url.QueryUnescape ('+' is a space, %XX is a
+// byte) but leaves malformed escapes such as a lone '%' or "%zz" untouched
+// instead of failing the whole string (D-22).
+func tolerantUnescape(s string) string {
+	if out, err := url.QueryUnescape(s); err == nil {
+		return out
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c == '+':
+			b.WriteByte(' ')
+		case c == '%' && i+2 < len(s) && isHexDigit(s[i+1]) && isHexDigit(s[i+2]):
+			b.WriteByte(unhexDigit(s[i+1])<<4 | unhexDigit(s[i+2]))
+			i += 2
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
+func isHexDigit(c byte) bool {
+	return ('0' <= c && c <= '9') || ('a' <= c && c <= 'f') || ('A' <= c && c <= 'F')
+}
+
+func unhexDigit(c byte) byte {
+	switch {
+	case '0' <= c && c <= '9':
+		return c - '0'
+	case 'a' <= c && c <= 'f':
+		return c - 'a' + 10
+	default:
+		return c - 'A' + 10
+	}
+}
+
+// asciiLower lowercases A-Z only, so byte offsets match the input. Offsets
+// found in strings.ToLower output must not be used on the original string:
+// invalid UTF-8 and some runes change length when lowercased.
+func asciiLower(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if 'A' <= c && c <= 'Z' {
+			b[i] = c + ('a' - 'A')
+		}
+	}
+	return string(b)
+}
+
+// extractDownloadURL returns the first http/https/ftp/tftp URL in text.
+func extractDownloadURL(text string) string {
+	lower := asciiLower(text)
+	for _, scheme := range []string{"http://", "https://", "ftp://", "tftp://"} {
+		if idx := strings.Index(lower, scheme); idx != -1 {
+			if endIdx := strings.IndexAny(lower[idx:], " ;'\">\n\r\t"); endIdx != -1 {
+				return text[idx : idx+endIdx]
+			}
+			return text[idx:]
+		}
+	}
+	return ""
 }
 
 func deriveDynamicPayloadFilename(cleanPath string, body []byte, lowerPayload string, downloadURL string) string {

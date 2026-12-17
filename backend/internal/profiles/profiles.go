@@ -41,15 +41,25 @@ type SMBProfile struct {
 	NtlmChallenge string
 }
 
+// NameResolutionProfile controls the LLMNR / NBT-NS decoys (D-55). Only the
+// listed names are answered; every other query is logged and left
+// unanswered so production clients on the LAN keep resolving normally.
+// Matching is case-insensitive on the first label. The list can be extended
+// at runtime with HONEYPOT_NAME_DECOYS (comma separated).
+type NameResolutionProfile struct {
+	DecoyNames []string
+}
+
 type HoneypotProfile struct {
-	Name        string
-	DisplayName string
-	Services    []string
-	Telnet      TelnetProfile
-	HTTP        HTTPProfile
-	FTP         FTPProfile
-	SSH         SSHProfile
-	SMB         SMBProfile
+	Name           string
+	DisplayName    string
+	Services       []string
+	Telnet         TelnetProfile
+	HTTP           HTTPProfile
+	FTP            FTPProfile
+	SSH            SSHProfile
+	SMB            SMBProfile
+	NameResolution NameResolutionProfile
 }
 
 var Profiles = map[string]*HoneypotProfile{
@@ -134,6 +144,9 @@ var Profiles = map[string]*HoneypotProfile{
 			SigningPolicy: 1,
 			NtlmChallenge: "1122334455667788",
 		},
+		NameResolution: NameResolutionProfile{
+			DecoyNames: []string{"ubuntu-srv"},
+		},
 	},
 	"windows_server": {
 		Name:        "windows_server",
@@ -174,6 +187,12 @@ var Profiles = map[string]*HoneypotProfile{
 			ServerGUID:    "7da29f0dd5324af6a9b7227bb3140f9c",
 			SigningPolicy: 1,
 			NtlmChallenge: "0123456789abcdef",
+		},
+		NameResolution: NameResolutionProfile{
+			// The persona host plus the SQL server named in the SMB decoy
+			// share (deployment_config.ini), so a follow-up lookup by an
+			// attacker who read that file lands on the honeypot.
+			DecoyNames: []string{"WIN-SRV2019", "SQL-PROD-01"},
 		},
 	},
 }

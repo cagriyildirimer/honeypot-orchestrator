@@ -11,14 +11,14 @@ import (
 	"time"
 
 	"honeypot-orchestrator/backend/internal/defense"
-	"honeypot-orchestrator/backend/internal/services"
 	"honeypot-orchestrator/backend/internal/logger"
 	"honeypot-orchestrator/backend/internal/profiles"
+	"honeypot-orchestrator/backend/internal/services"
 )
 
 type SMBHoneypot struct {
 	baseService *services.BaseTCPService
-	profile     *profiles.HoneypotProfile
+	profile     services.ProfileHolder
 }
 
 func NewSMBHoneypot(
@@ -29,7 +29,8 @@ func NewSMBHoneypot(
 	ds *defense.DefenseSystem,
 	initialProfile *profiles.HoneypotProfile,
 ) *SMBHoneypot {
-	s := &SMBHoneypot{profile: initialProfile}
+	s := &SMBHoneypot{}
+	s.profile.Store(initialProfile)
 	s.baseService = services.NewBaseTCPService(name, host, port, el, ds, s.handleClient)
 	return s
 }
@@ -59,7 +60,7 @@ func (s *SMBHoneypot) Proto() string {
 }
 
 func (s *SMBHoneypot) SetProfile(prof *profiles.HoneypotProfile) {
-	s.profile = prof
+	s.profile.Store(prof)
 }
 
 func (s *SMBHoneypot) handleClient(ctx context.Context, conn net.Conn) error {
@@ -70,6 +71,7 @@ func (s *SMBHoneypot) handleClient(ctx context.Context, conn net.Conn) error {
 	}
 	srcIP := tcpAddr.IP.String()
 	srcPort := tcpAddr.Port
+	prof := s.profile.Load()
 
 	s.baseService.LogEvent("connection", map[string]interface{}{
 		"src_ip":   srcIP,
@@ -92,7 +94,7 @@ func (s *SMBHoneypot) handleClient(ctx context.Context, conn net.Conn) error {
 				"summary":  "SMB1 negotiate request captured.",
 			})
 
-			challenge, _ := hexToBytes(s.profile.SMB.NtlmChallenge)
+			challenge, _ := hexToBytes(prof.SMB.NtlmChallenge)
 			if len(challenge) == 0 {
 				challenge = []byte{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88}
 			}
@@ -103,7 +105,7 @@ func (s *SMBHoneypot) handleClient(ctx context.Context, conn net.Conn) error {
 				smb1Request.userID,
 				smb1Request.treeID,
 				challenge,
-				s.profile.SMB.Domain,
+				prof.SMB.Domain,
 			)
 
 			if err := writeNbssFrame(conn, smbResp); err != nil {
@@ -133,9 +135,9 @@ func (s *SMBHoneypot) handleClient(ctx context.Context, conn net.Conn) error {
 						sessionSetup.processID,
 						sessionSetup.treeID,
 						0x0800,
-						s.profile.SMB.NativeOS,
-						s.profile.SMB.NativeLanman,
-						s.profile.SMB.Domain,
+						prof.SMB.NativeOS,
+						prof.SMB.NativeLanman,
+						prof.SMB.Domain,
 					)
 					_ = writeNbssFrame(conn, setupResp)
 				}
@@ -161,7 +163,7 @@ func (s *SMBHoneypot) handleClient(ctx context.Context, conn net.Conn) error {
 
 	clientDialects := extractSmb2Dialects(firstPacket)
 	signingPolicies := map[int]string{0: "disabled", 1: "enabled", 2: "required"}
-	signingPolicyStr := signingPolicies[s.profile.SMB.SigningPolicy]
+	signingPolicyStr := signingPolicies[prof.SMB.SigningPolicy]
 	if signingPolicyStr == "" {
 		signingPolicyStr = "enabled"
 	}
@@ -171,13 +173,13 @@ func (s *SMBHoneypot) handleClient(ctx context.Context, conn net.Conn) error {
 		"src_port":           srcPort,
 		"dialects":           strings.Join(clientDialects, ", "),
 		"dialect_negotiated": "SMB 3.1.1",
-		"server_guid":        s.profile.SMB.ServerGUID,
+		"server_guid":        prof.SMB.ServerGUID,
 		"signing_policy":     signingPolicyStr,
-		"native_os":          s.profile.SMB.NativeOS,
+		"native_os":          prof.SMB.NativeOS,
 		"summary":            "SMB2 negotiate request captured.",
 	})
 
-	serverGuidBytes, _ := hexToBytes(s.profile.SMB.ServerGUID)
+	serverGuidBytes, _ := hexToBytes(prof.SMB.ServerGUID)
 	if len(serverGuidBytes) == 0 {
 		serverGuidBytes = make([]byte, 16)
 	}
@@ -186,7 +188,7 @@ func (s *SMBHoneypot) handleClient(ctx context.Context, conn net.Conn) error {
 		negotiateRequest.messageID,
 		negotiateRequest.credits,
 		serverGuidBytes,
-		s.profile.SMB.SigningPolicy,
+		prof.SMB.SigningPolicy,
 	)
 
 	if err := writeNbssFrame(conn, negotiateResp); err != nil {
@@ -208,13 +210,13 @@ func (s *SMBHoneypot) handleClient(ctx context.Context, conn net.Conn) error {
 		"src_ip":            srcIP,
 		"src_port":          srcPort,
 		"ntlm_message_type": ntlmMessageType(ntlmNegotiate),
-		"ntlm_challenge":    s.profile.SMB.NtlmChallenge,
-		"native_os":         s.profile.SMB.NativeOS,
+		"ntlm_challenge":    prof.SMB.NtlmChallenge,
+		"native_os":         prof.SMB.NativeOS,
 		"signing_policy":    signingPolicyStr,
 		"summary":           "SMB session setup negotiate captured.",
 	})
 
-	challenge, _ := hexToBytes(s.profile.SMB.NtlmChallenge)
+	challenge, _ := hexToBytes(prof.SMB.NtlmChallenge)
 	if len(challenge) == 0 {
 		challenge = []byte{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88}
 	}
@@ -224,9 +226,9 @@ func (s *SMBHoneypot) handleClient(ctx context.Context, conn net.Conn) error {
 		sessionSetupRequest.credits,
 		sessionID,
 		challenge,
-		s.profile.SMB.Domain,
-		s.profile.SMB.Hostname,
-		s.profile.SMB.DNSDomain,
+		prof.SMB.Domain,
+		prof.SMB.Hostname,
+		prof.SMB.DNSDomain,
 	)
 
 	if err := writeNbssFrame(conn, challengeResp); err != nil {
@@ -332,10 +334,10 @@ func (s *SMBHoneypot) handleClient(ctx context.Context, conn net.Conn) error {
 
 			decoyContent := fmt.Sprintf(
 				"[Deployment]\r\nAdminPassword=%s123!\r\nDomainController=%s.%s\r\nSQLServer=SQL-PROD-01.%s\r\n",
-				s.profile.SMB.Hostname,
-				strings.ToUpper(s.profile.SMB.Hostname),
-				s.profile.SMB.DNSDomain,
-				s.profile.SMB.DNSDomain,
+				prof.SMB.Hostname,
+				strings.ToUpper(prof.SMB.Hostname),
+				prof.SMB.DNSDomain,
+				prof.SMB.DNSDomain,
 			)
 
 			resp := buildSmb2ReadResponse(msgID, creditReq, sessionID, treeID, []byte(decoyContent))
@@ -371,8 +373,20 @@ func writeNbssFrame(conn net.Conn, payload []byte) error {
 	length := len(payload)
 	header := []byte{0x00, byte(length >> 16 & 0xFF), byte(length >> 8 & 0xFF), byte(length & 0xFF)}
 	conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-	_, err := conn.Write(append(header, payload...))
-	return err
+	frame := append(header, payload...)
+	for len(frame) > 0 {
+		n, err := conn.Write(frame)
+		if n > 0 {
+			frame = frame[n:]
+		}
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return io.ErrShortWrite
+		}
+	}
+	return nil
 }
 
 type smb2Header struct {
@@ -437,7 +451,7 @@ func extractSessionSetupSecurityBlob(packet []byte) []byte {
 	}
 	offset := int(binary.LittleEndian.Uint16(packet[76:78]))
 	length := int(binary.LittleEndian.Uint16(packet[78:80]))
-	if length <= 0 || offset+length > len(packet) {
+	if length <= 0 || offset > len(packet) || length > len(packet)-offset {
 		return nil
 	}
 	return packet[offset : offset+length]
@@ -691,72 +705,123 @@ type smb1SessionSetupIdentity struct {
 	workstation string
 }
 
+// parseSmb1SessionSetupIdentity extracts the account name, domain and
+// workstation from an SMB_COM_SESSION_SETUP_ANDX request. Every offset and
+// length in the request is attacker controlled, so all of them are checked
+// against the packet before use (S-01).
+//
+// Layouts ([MS-CIFS] 2.2.4.53.1, [MS-SMB] 2.2.4.6.1):
+//   - WordCount 13 (NT LM 0.12, no extended security): word 7 is
+//     OEMPasswordLen, word 8 UnicodePasswordLen; the data block holds the two
+//     passwords followed by AccountName, PrimaryDomain, NativeOS, NativeLanMan.
+//   - WordCount 12 (extended security): word 7 is SecurityBlobLength; the
+//     data block starts with an NTLMSSP/SPNEGO blob.
 func parseSmb1SessionSetupIdentity(packet []byte) smb1SessionSetupIdentity {
 	var identity smb1SessionSetupIdentity
-	if len(packet) < 32 {
-		return identity
-	}
 	header, err := parseSMB1Header(packet)
-	if err != nil {
+	if err != nil || len(packet) < smb1HeaderLen+1 {
 		return identity
 	}
 
-	wordCount := int(packet[32])
-	dataStart := 33 + wordCount*2
-	if dataStart+2 > len(packet) {
+	wordCount := int(packet[smb1HeaderLen])
+	paramsStart := smb1HeaderLen + 1
+	paramsEnd := paramsStart + wordCount*2
+	if paramsEnd+2 > len(packet) {
 		return identity
 	}
+	word := func(i int) int {
+		off := paramsStart + i*2
+		return int(binary.LittleEndian.Uint16(packet[off : off+2]))
+	}
 
-	oemPasswordLength := int(binary.LittleEndian.Uint16(packet[33+13*2 : 33+13*2+2]))
-	unicodePasswordLength := int(binary.LittleEndian.Uint16(packet[33+14*2 : 33+14*2+2]))
+	byteCount := int(binary.LittleEndian.Uint16(packet[paramsEnd : paramsEnd+2]))
+	dataStart := paramsEnd + 2
+	dataEnd := dataStart + byteCount
+	if dataEnd > len(packet) {
+		dataEnd = len(packet) // tolerate a lying ByteCount, never read past the packet
+	}
 
-	stringsBytes := packet[dataStart+oemPasswordLength+unicodePasswordLength:]
-	if header.flags2&0x8000 != 0 {
-		absOffset := 32 + dataStart + 2 + oemPasswordLength + unicodePasswordLength
-		if absOffset%2 != 0 && len(stringsBytes) > 0 {
-			stringsBytes = stringsBytes[1:]
+	switch wordCount {
+	case 13:
+		oemLen := word(7)
+		uniLen := word(8)
+		pos := dataStart + oemLen + uniLen
+		if pos > dataEnd {
+			return identity
 		}
-		parsed := splitSmbStrings(stringsBytes, "utf-16le")
-		if len(parsed) > 0 {
-			identity.username = parsed[0]
+		var fields []string
+		if header.flags2&0x8000 != 0 { // SMB_FLAGS2_UNICODE
+			// Unicode strings are 2-byte aligned relative to the SMB header.
+			if pos%2 != 0 {
+				pos++
+			}
+			if pos > dataEnd {
+				return identity
+			}
+			fields = readSmbStrings(packet[pos:dataEnd], true, 4)
+		} else {
+			fields = readSmbStrings(packet[pos:dataEnd], false, 4)
 		}
-		if len(parsed) > 1 {
-			identity.domain = parsed[1]
+		if len(fields) > 0 {
+			identity.username = fields[0]
 		}
-		if len(parsed) > 2 {
-			identity.workstation = parsed[2]
+		if len(fields) > 1 {
+			identity.domain = fields[1]
 		}
-	} else {
-		parsed := splitSmbStrings(stringsBytes, "ascii")
-		if len(parsed) > 0 {
-			identity.username = parsed[0]
+	case 12:
+		blobLen := word(7)
+		if dataStart+blobLen > dataEnd {
+			blobLen = dataEnd - dataStart
 		}
-		if len(parsed) > 1 {
-			identity.domain = parsed[1]
-		}
-		if len(parsed) > 2 {
-			identity.workstation = parsed[2]
-		}
+		domain, username, workstation := parseNtlmAuthenticate(packet[dataStart : dataStart+blobLen])
+		identity.username = username
+		identity.domain = domain
+		identity.workstation = workstation
 	}
 
 	return identity
 }
 
-func splitSmbStrings(data []byte, encoding string) []string {
-	var s string
-	if encoding == "utf-16le" {
-		s = decodeUTF16LE(data)
-	} else {
-		s = string(data)
-	}
-	parts := strings.Split(s, "\x00")
-	var res []string
-	for _, p := range parts {
-		if strings.TrimSpace(p) != "" {
-			res = append(res, p)
+const (
+	smb1HeaderLen = 32
+	// smbStringMax caps a single decoded string field.
+	smbStringMax = 256
+)
+
+// readSmbStrings reads up to max consecutive NUL-terminated strings. Empty
+// fields are kept so positions stay meaningful (anonymous logins send an
+// empty account name).
+func readSmbStrings(data []byte, unicode bool, max int) []string {
+	var out []string
+	pos := 0
+	for len(out) < max && pos < len(data) {
+		if unicode {
+			end := pos
+			for end+1 < len(data) && (data[end] != 0 || data[end+1] != 0) {
+				end += 2
+			}
+			if end+1 >= len(data) {
+				end = len(data) - (len(data)-pos)%2
+			}
+			out = append(out, truncateRunes(decodeUTF16LE(data[pos:end]), smbStringMax))
+			pos = end + 2
+		} else {
+			end := bytes.IndexByte(data[pos:], 0)
+			if end < 0 {
+				end = len(data) - pos
+			}
+			out = append(out, truncateRunes(string(data[pos:pos+end]), smbStringMax))
+			pos += end + 1
 		}
 	}
-	return res
+	return out
+}
+
+func truncateRunes(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	return strings.ToValidUTF8(s[:max], "")
 }
 
 func buildSmb1SessionSetupResponse(multiplexID uint16, processID uint32, treeID, userID uint16, nativeOS, nativeLanman, domain string) []byte {
@@ -884,10 +949,10 @@ func readNtlmField(token []byte, offset int) string {
 	}
 	length := int(binary.LittleEndian.Uint16(token[offset : offset+2]))
 	dataOffset := int(binary.LittleEndian.Uint32(token[offset+4 : offset+8]))
-	if length <= 0 || dataOffset+length > len(token) {
+	if length <= 0 || dataOffset < 0 || dataOffset > len(token) || length > len(token)-dataOffset {
 		return ""
 	}
-	return decodeUTF16LE(token[dataOffset : dataOffset+length])
+	return truncateRunes(decodeUTF16LE(token[dataOffset:dataOffset+length]), smbStringMax)
 }
 
 func asn1Length(length int) []byte {

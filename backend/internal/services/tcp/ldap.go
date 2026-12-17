@@ -3,19 +3,20 @@ package tcp
 import (
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"strings"
 	"time"
 
 	"honeypot-orchestrator/backend/internal/defense"
-	"honeypot-orchestrator/backend/internal/services"
 	"honeypot-orchestrator/backend/internal/logger"
 	"honeypot-orchestrator/backend/internal/profiles"
+	"honeypot-orchestrator/backend/internal/services"
 )
 
 type LDAPHoneypot struct {
 	baseService *services.BaseTCPService
-	profile     *profiles.HoneypotProfile
+	profile     services.ProfileHolder
 }
 
 func NewLDAPHoneypot(
@@ -26,7 +27,8 @@ func NewLDAPHoneypot(
 	ds *defense.DefenseSystem,
 	initialProfile *profiles.HoneypotProfile,
 ) *LDAPHoneypot {
-	l := &LDAPHoneypot{profile: initialProfile}
+	l := &LDAPHoneypot{}
+	l.profile.Store(initialProfile)
 	l.baseService = services.NewBaseTCPService(name, host, port, el, ds, l.handleClient)
 	return l
 }
@@ -56,7 +58,7 @@ func (l *LDAPHoneypot) Proto() string {
 }
 
 func (l *LDAPHoneypot) SetProfile(prof *profiles.HoneypotProfile) {
-	l.profile = prof
+	l.profile.Store(prof)
 }
 
 func (l *LDAPHoneypot) handleClient(ctx context.Context, conn net.Conn) error {
@@ -75,13 +77,10 @@ func (l *LDAPHoneypot) handleClient(ctx context.Context, conn net.Conn) error {
 
 	for {
 		conn.SetReadDeadline(time.Now().Add(15 * time.Second))
-		buf := make([]byte, 4096)
-		n, err := conn.Read(buf)
-		if err != nil || n == 0 {
+		packet, err := readLDAPMessage(conn)
+		if err != nil {
 			break
 		}
-
-		packet := buf[:n]
 		handled, err := l.handlePacket(conn, packet, srcIP, srcPort)
 		if err != nil || !handled {
 			break
@@ -89,6 +88,52 @@ func (l *LDAPHoneypot) handleClient(ctx context.Context, conn net.Conn) error {
 	}
 
 	return nil
+}
+
+const ldapMaxMessageSize = 4096
+
+// readLDAPMessage reads exactly one BER LDAPMessage from a TCP stream. TCP
+// reads do not preserve messages, so a single Conn.Read both rejected valid
+// fragmented requests and could merge pipelined requests. Length octets and
+// the resulting allocation are bounded before the body is read.
+func readLDAPMessage(r io.Reader) ([]byte, error) {
+	header := make([]byte, 2)
+	if _, err := io.ReadFull(r, header); err != nil {
+		return nil, err
+	}
+	if header[0] != 0x30 {
+		return nil, fmt.Errorf("invalid LDAP message tag 0x%02x", header[0])
+	}
+
+	length := int(header[1])
+	if header[1]&0x80 != 0 {
+		n := int(header[1] & 0x7f)
+		if n == 0 || n > berMaxLengthOctets {
+			return nil, fmt.Errorf("invalid LDAP length octet count %d", n)
+		}
+		lengthBytes := make([]byte, n)
+		if _, err := io.ReadFull(r, lengthBytes); err != nil {
+			return nil, err
+		}
+		header = append(header, lengthBytes...)
+		length = 0
+		for _, b := range lengthBytes {
+			if length > ldapMaxMessageSize>>8 {
+				return nil, fmt.Errorf("LDAP message exceeds %d bytes", ldapMaxMessageSize)
+			}
+			length = length<<8 | int(b)
+		}
+	}
+	if length > ldapMaxMessageSize-len(header) {
+		return nil, fmt.Errorf("LDAP message exceeds %d bytes", ldapMaxMessageSize)
+	}
+
+	packet := make([]byte, len(header)+length)
+	copy(packet, header)
+	if _, err := io.ReadFull(r, packet[len(header):]); err != nil {
+		return nil, err
+	}
+	return packet, nil
 }
 
 func (l *LDAPHoneypot) handlePacket(conn net.Conn, packet []byte, srcIP string, srcPort int) (bool, error) {
@@ -127,9 +172,9 @@ func (l *LDAPHoneypot) handlePacket(conn net.Conn, packet []byte, srcIP string, 
 
 		var responses [][]byte
 		if baseDN == "" { // rootDSE
-			responses = buildRootDSESearchResponse(messageID, l.profile)
+			responses = buildRootDSESearchResponse(messageID, l.profile.Load())
 		} else {
-			mockEntries := buildADMockEntries(l.profile)
+			mockEntries := buildADMockEntries(l.profile.Load())
 			for _, entry := range mockEntries {
 				responses = append(responses, buildSearchEntryResponse(messageID, entry.DN, entry.Attributes))
 			}
@@ -168,8 +213,15 @@ func (l *LDAPHoneypot) handlePacket(conn net.Conn, packet []byte, srcIP string, 
 	return false, nil
 }
 
+// berMaxLengthOctets bounds the long-form BER length. Four octets already
+// describe 4 GiB, far beyond any LDAP message this decoy accepts.
+const berMaxLengthOctets = 4
+
+// readTLV decodes one BER TLV at offset. All lengths come from the network,
+// so the long form is limited to 4 octets, the indefinite form is rejected
+// and the value must fit in the remaining buffer (S-02).
 func readTLV(data []byte, offset int) (byte, int, []byte, int, error) {
-	if offset >= len(data) {
+	if offset < 0 || offset >= len(data) {
 		return 0, 0, nil, 0, fmt.Errorf("missing BER tag")
 	}
 	tag := data[offset]
@@ -183,23 +235,32 @@ func readTLV(data []byte, offset int) (byte, int, []byte, int, error) {
 	var length int
 	if firstLength&0x80 != 0 {
 		size := int(firstLength & 0x7F)
-		if offset+size > len(data) {
+		if size == 0 {
+			return 0, 0, nil, 0, fmt.Errorf("indefinite BER length not allowed")
+		}
+		if size > berMaxLengthOctets {
+			return 0, 0, nil, 0, fmt.Errorf("BER length uses %d octets", size)
+		}
+		if size > len(data)-offset {
 			return 0, 0, nil, 0, fmt.Errorf("truncated BER length size")
 		}
-		val := 0
+		var val uint64
 		for i := 0; i < size; i++ {
-			val = (val << 8) | int(data[offset+i])
+			val = (val << 8) | uint64(data[offset+i])
 		}
-		length = val
+		if val > uint64(len(data)) {
+			return 0, 0, nil, 0, fmt.Errorf("truncated BER payload")
+		}
+		length = int(val)
 		offset += size
 	} else {
 		length = int(firstLength)
 	}
 
-	end := offset + length
-	if end > len(data) {
+	if length < 0 || length > len(data)-offset {
 		return 0, 0, nil, 0, fmt.Errorf("truncated BER payload")
 	}
+	end := offset + length
 
 	return tag, length, data[offset:end], end, nil
 }
@@ -217,10 +278,18 @@ func parseLdapMessage(packet []byte) (int, byte, []byte, error) {
 	if err != nil || idTag != 0x02 {
 		return 0, 0, nil, fmt.Errorf("invalid message ID tag")
 	}
+	// MessageID ::= INTEGER (0 .. 2^31-1): at most 4 content octets, and a
+	// leading zero is only needed when the next octet has its top bit set.
+	if len(idBytes) == 0 || len(idBytes) > 5 || (len(idBytes) == 5 && idBytes[0] != 0) || idBytes[0]&0x80 != 0 {
+		return 0, 0, nil, fmt.Errorf("invalid message ID")
+	}
 
 	messageID := 0
 	for _, b := range idBytes {
 		messageID = (messageID << 8) | int(b)
+	}
+	if messageID > 0x7FFFFFFF {
+		return 0, 0, nil, fmt.Errorf("message ID out of range")
 	}
 
 	if offset >= len(body) {
@@ -349,7 +418,7 @@ func berSequence(payload []byte) []byte {
 
 func berInteger(val int) []byte {
 	var encoded []byte
-	if val == 0 {
+	if val <= 0 { // only non-negative IDs are ever encoded; never index an empty slice
 		encoded = []byte{0x00}
 	} else {
 		temp := val
