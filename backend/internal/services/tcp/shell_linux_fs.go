@@ -131,7 +131,7 @@ func buildLinuxBaseFS(p linuxPersona) vfsBase {
 	b.file("/home/ubuntu/.profile", 0644, "ubuntu", "# ~/.profile: executed by the command interpreter for login shells.\n")
 	b.file("/home/ubuntu/.ssh/authorized_keys", 0600, "ubuntu", "")
 
-	b.file("/var/www/html/index.html", 0644, "root", "<!DOCTYPE html>\n<html>\n<head>\n<title>Welcome to nginx!</title>\n</head>\n<body>\n<h1>Welcome to nginx!</h1>\n</body>\n</html>\n")
+	b.file("/var/www/html/index.html", 0644, "root", nginxDefaultPage) // what the HTTP decoy serves
 	b.file("/var/log/auth.log", 0640, "syslog", "")
 	b.file("/var/log/syslog", 0640, "syslog", "")
 	b.file("/var/log/dpkg.log", 0644, "root", "")

@@ -1,5 +1,16 @@
 # Honeypot Orchestrator - Memory & Next Steps
 
+## 2026-12-17 — HTTP persona'ları profile göre
+
+- `tcp/http_personas.go`: `httpPersonaFor` önce `HONEYPOT_HTTP_PERSONA` env'ine, sonra `profile.HTTP.Persona`'ya bakıyor; ikisi de boşsa fortigate.
+  - linux_server → nginx (Ubuntu 1.18.0 varsayılan site, 612 bayt; ETag ve Last-Modified persona Built zamanından).
+  - windows_server → iis (iisstart.htm + iisstart.png, IIS 404/405 sayfaları, X-Powered-By: ASP.NET).
+- FortiGate kodu `fortigateResponse` içine taşındı, env ile seçilebiliyor. credential_attempt özeti persona'yı yazıyor; FORTIGATE-VM64 alan adı yalnızca fortigate persona'sında ekleniyor.
+- Büyük başlık 400 yanıtı persona'ya göre: nginx sayfası / http.sys (Microsoft-HTTPAPI/2.0) / FortiGate.
+- Kabuktaki `/var/www/html/index.html` = `nginxDefaultPage`.
+- Doğrulama: nmap -sV ile `nginx 1.18.0 (Ubuntu)` ve `Microsoft IIS httpd 10.0`; whatweb başlıkları doğru tanıdı.
+- Bilinen küçük fark: iisstart.png 169 bayt (gerçeği yaklaşık 99 KB, düz mavi PNG).
+
 ## 2026-12-17 — Yapılandırma temizliği
 
 - `HONEYPOT_HOST` artık config.yaml'daki servis `host` değerinin önünde. Öncelik: servis env > HONEYPOT_HOST > servis dosya > genel dosya. Önceden config.yaml her servise 0.0.0.0 yazdığı için HONEYPOT_HOST servislerde etkisizdi.

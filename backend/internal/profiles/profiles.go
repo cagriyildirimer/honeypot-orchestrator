@@ -6,6 +6,11 @@ type TelnetProfile struct {
 	LoginFailedResponse string
 }
 
+// HTTPProfile picks the web server persona: nginx, iis or fortigate.
+type HTTPProfile struct {
+	Persona string
+}
+
 type FTPProfile struct {
 	Banner              string
 	UserPromptResponse  string
@@ -41,6 +46,7 @@ type HoneypotProfile struct {
 	DisplayName    string
 	Services       []string
 	Telnet         TelnetProfile
+	HTTP           HTTPProfile
 	FTP            FTPProfile
 	SSH            SSHProfile
 	SMB            SMBProfile
@@ -80,6 +86,7 @@ var Profiles = map[string]*HoneypotProfile{
 		Name:        "linux_server",
 		DisplayName: "Linux Server Profile",
 		Services:    []string{"http_linux", "ssh_linux", "ftp_linux", "telnet_linux"},
+		HTTP:        HTTPProfile{Persona: "nginx"},
 		Telnet: TelnetProfile{
 			Banner:              "Ubuntu 22.04.3 LTS\r\nubuntu-srv login: ",
 			PasswordPrompt:      "Password: ",
@@ -111,6 +118,7 @@ var Profiles = map[string]*HoneypotProfile{
 		Name:        "windows_server",
 		DisplayName: "Windows Server Profile",
 		Services:    []string{"http_windows", "dns_windows", "netbios_windows", "ldap_windows", "ldaps_windows", "mssql_windows", "rdp_windows", "smb_windows", "llmnr_windows", "nbtnns_windows", "ssh_windows", "rpc_windows", "winrm_windows", "ftp_windows"},
+		HTTP:        HTTPProfile{Persona: "iis"},
 		Telnet: TelnetProfile{
 			Banner:              "Microsoft Telnet Service\r\nlogin: ",
 			PasswordPrompt:      "Password: ",

@@ -36,6 +36,8 @@ Proje Docker ile çalışır ve görev odaklı servislere ayrılmıştır:
 - `empty`: Honeypot listener açılmaz, sadece altyapı çalışır.
 - `linux_server`: HTTP, SSH, FTP ve Telnet yüzeyi sunar. TCP TTL değeri 64 olarak ayarlanır.
 - `windows_server`: HTTP, DNS, NetBIOS, LDAP, LDAPS, MSSQL, RDP, SMB, LLMNR, NBTNS ve SSH yüzeyi sunar. TCP TTL değeri 128 yapılır, TCP pencereleri Windows Server mimarisine benzetilir.
+- HTTP decoy'u profile uyar: `linux_server` Ubuntu'nun nginx 1.18.0 varsayılan sitesi gibi, `windows_server` IIS 10 varsayılan sitesi gibi yanıt verir. Başlıklar, hata sayfaları ve 405/404 davranışı gerçek sunucununkiyle aynıdır (nmap ve whatweb gerçek sunucu olarak tanır). Linux'ta sunulan `index.html`, kabukta `/var/www/html/index.html` olarak görünen dosyanın aynısıdır.
+- FortiGate SSL-VPN giriş sayfasını istersen `HONEYPOT_HTTP_PERSONA=fortigate` ver (`nginx` veya `iis` ile de zorlanabilir). İstek loglama ve payload yakalama üç persona'da da aynıdır.
 
 Profil değişimi panelden tek tuşla atomik olarak yapılır. Bir servis başlatılamazsa orkestratör önceki profil durumuna güvenli şekilde geri döner (rollback).
 

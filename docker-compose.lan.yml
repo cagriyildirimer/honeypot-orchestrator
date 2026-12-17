@@ -218,6 +218,7 @@ services:
       HONEYPOT_RUN_AS: "65534:65534"
       HONEYPOT_DB_MIGRATE: "false"
       HONEYPOT_FIREWALL: "external"
+      HONEYPOT_HTTP_PERSONA: "${HONEYPOT_HTTP_PERSONA:-}"
       HONEYPOT_PAYLOAD_FETCH: "${HONEYPOT_PAYLOAD_FETCH:-true}"
       HONEYPOT_PAYLOAD_QUOTA_MB: "${HONEYPOT_PAYLOAD_QUOTA_MB:-512}"
       # High-interaction sandbox (see honeypot-sandbox below).
