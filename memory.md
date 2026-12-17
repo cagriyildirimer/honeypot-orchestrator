@@ -1,5 +1,21 @@
 # Honeypot Orchestrator - Memory & Next Steps
 
+## 2026-12-17 — E adımı, 1. parça (inandırıcı Linux shell)
+
+- SSH ve Telnet'teki Linux taklit shell'i tamamen yeniden yazıldı (`services/tcp/shell_*.go`):
+  - bash alt kümesi: tırnaklar, `$VAR`/`${VAR:-x}`/`$?`, `$(...)`, ters tırnak, `~`, glob, `|`, `;`, `&&`, `||`, `>`, `>>`, `<`, `2>`, `2>&1`, `&>`. Değişkenler bash'teki gibi komut anında açılıyor.
+  - ~120 komut (ls -la, ps aux, wget/curl, base64 -d, sh -c, crontab, sudo, history, help...).
+  - Persona tek yerden geliyor (hostname profilin SMB.Hostname'i, Ubuntu 22.04.3, 5.15.0-88, OpenSSH 8.9p1 banner'ıyla uyumlu). uname, hostname, /etc/hosts, /proc, MOTD, `last` birbiriyle tutarlı.
+- Sanal dosya sistemi: ortak salt-okunur taban ve saldırgan IP'si başına bir katman.
+  - Katman yeniden bağlanınca ve SSH↔Telnet arasında korunuyor.
+  - Sınırlar: IP başına 4 MiB / 2000 düğüm, en fazla 512 IP.
+- `bash -c`, kaynak gösterilen betik, `eval` ve `base64 -d | sh` ile çalışan iç komutlar ayrı `*_command` olayı olarak kaydediliyor (`mode:nested`, `via`). Etkileşimli komutlar `cwd` alanı taşıyor.
+- SSH exec: gerçek çıkış kodu, ayrı stderr kanalı, LF satır sonu.
+- Windows `help` çıktısı artık cmd.exe'ninki; "Supported commands" ifşası kalktı.
+- Sırada (E devamı):
+  - "ikinci denemede her şifre kabul" kuralı ve sabit NTLM challenge
+  - breadcrumb/honeytoken'lar (.bash_history, config dosyaları)
+
 ## 2026-12-17 — C adımı (saldırgan sayfası)
 
 - Panelde yeni "Attackers" sayfası (`/attackers`, `/attackers/<ip>`): liste (pencere/sıralama/IP filtresi), profil (MITRE ATT&CK özeti, TI, SSH istemcileri/HASSH, şifreler, oturumlar → oynatıcı, tüm servislerde zaman çizelgesi).
