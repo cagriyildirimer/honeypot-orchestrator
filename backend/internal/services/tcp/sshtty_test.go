@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"errors"
 	"io"
 	"strings"
 	"testing"
@@ -140,5 +141,24 @@ func TestSSHExecRunsAndIsLogged(t *testing.T) {
 	}
 	if cast := castText(t, waitRecording(t, el)); !strings.Contains(cast, "whoami; uname -a") {
 		t.Fatalf("exec command not in recording:\n%s", cast)
+	}
+}
+
+func TestSSHExecExitStatus(t *testing.T) {
+	hp, _, _ := startTestSSH(t)
+	client := dialTestSSH(t, hp)
+	defer client.Close()
+
+	sess, err := client.NewSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := sess.Output(`cd /tmp && echo "in $PWD"; cat /nope; exit 3`)
+	var exitErr *ssh.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitStatus() != 3 {
+		t.Fatalf("want exit status 3, got %v", err)
+	}
+	if string(out) != "in /tmp\n" { // stderr travels separately
+		t.Fatalf("exec stdout %q", out)
 	}
 }

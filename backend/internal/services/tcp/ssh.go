@@ -283,6 +283,10 @@ func (s *SSHHoneypot) handleSession(channel ssh.Channel, username string, srcIP 
 	defer channel.Close()
 
 	isWindows := strings.Contains(s.profile.Load().Name, "windows")
+	if !isWindows {
+		s.runLinuxShell(channel, username, srcIP, srcPort)
+		return
+	}
 
 	var welcome string
 	if isWindows {
@@ -352,6 +356,38 @@ func (s *SSHHoneypot) handleSession(channel ssh.Channel, username string, srcIP 
 			_, _ = channel.Write([]byte(response))
 		}
 	}
+}
+
+// runLinuxShell is the interactive Ubuntu bash behind an SSH PTY session.
+func (s *SSHHoneypot) runLinuxShell(channel ssh.Channel, username, srcIP string, srcPort int) {
+	prof := s.profile.Load()
+	sh := newSessionShell(prof, username, srcIP, srcPort, s.baseService.LogEvent, "ssh_command")
+	sh.Interactive = true
+	_, _ = channel.Write(crlf([]byte(linuxMOTD(sh.P))))
+
+	reader := bufio.NewReader(channel)
+	for !sh.Exited {
+		_, _ = channel.Write([]byte(sh.Prompt()))
+		lineBytes, err := readLine(reader, channel)
+		if err != nil {
+			return
+		}
+		cmd := strings.TrimSpace(string(lineBytes))
+		if cmd == "" {
+			continue
+		}
+		s.baseService.LogEvent("ssh_command", map[string]interface{}{
+			"src_ip":   srcIP,
+			"src_port": srcPort,
+			"profile":  prof.Name,
+			"username": username,
+			"command":  cmd,
+			"cwd":      sh.Cwd,
+			"summary":  fmt.Sprintf("SSH command executed by '%s': %s", username, cmd),
+		})
+		_, _ = channel.Write(crlf(sh.Run(cmd)))
+	}
+	_, _ = channel.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{uint32(sh.Status)}))
 }
 
 // readLine reads one interactive line with echo. At most maxLineLen bytes
@@ -442,72 +478,12 @@ func (s *SSHHoneypot) executeMockCommand(channel ssh.Channel, baseCmd, arg, user
 		case "netstat":
 			return fmt.Sprintf("\r\nActive Connections\r\n\r\n  Proto  Local Address          Foreign Address        State\r\n  TCP    192.168.1.240:22       %s:%d     ESTABLISHED\r\n  TCP    192.168.1.240:3389     0.0.0.0:0              LISTENING\r\n  TCP    192.168.1.240:445      0.0.0.0:0              LISTENING\r\n", srcIP, srcPort)
 		case "help":
-			return "Supported commands: whoami, cd, dir, ls, type, cat, ipconfig, systeminfo, net user, netstat, help, exit\r\n"
+			return windowsCmdHelp
 		default:
 			return fmt.Sprintf("'%s' is not recognized as an internal or external command,\r\noperable program or batch file.\r\n", baseCmd)
 		}
-	} else {
-		// Linux
-		switch baseCmd {
-		case "whoami":
-			return fmt.Sprintf("%s\r\n", username)
-		case "id":
-			if username == "root" {
-				return "uid=0(root) gid=0(root) groups=0(root)\r\n"
-			}
-			return fmt.Sprintf("uid=1000(%s) gid=1000(%s) groups=1000(%s)\r\n", username, username, username)
-		case "pwd":
-			return fmt.Sprintf("%s\r\n", *currentDir)
-		case "cd":
-			if arg == "" || arg == "~" {
-				if username == "root" {
-					*currentDir = "/root"
-				} else {
-					*currentDir = "/home/" + username
-				}
-				return ""
-			}
-			*currentDir = ResolveLinuxPath(*currentDir, arg)
-			return ""
-		case "ls", "dir":
-			if strings.Contains(*currentDir, "etc") {
-				return "passwd  group  hosts  resolv.conf\r\n"
-			}
-			filesList := []string{"Desktop", "Documents", "Downloads", "notes.txt"}
-			s.virtualFilesMu.Lock()
-			if userFiles, ok := s.virtualFiles[srcIP]; ok {
-				for name := range userFiles {
-					filesList = append(filesList, name)
-				}
-			}
-			s.virtualFilesMu.Unlock()
-			return strings.Join(filesList, "  ") + "\r\n"
-		case "cat":
-			if arg == "" {
-				return ""
-			}
-			if content, ok := s.getVirtualFileContent(srcIP, arg); ok {
-				return string(content) + "\r\n"
-			}
-			return GetMockFileContent(arg)
-		case "wget", "curl":
-			return runDownloadCommand(channel, baseCmd, arg, srcIP,
-				map[string]interface{}{"src_ip": srcIP, "src_port": srcPort, "profile": s.profile.Load().Name, "username": username},
-				s.baseService.LogEvent,
-				func(name string, content []byte) { s.addVirtualFile(srcIP, name, content) })
-		case "ifconfig", "ip":
-			return "eth0: flags=4163<UP,BROADCAST,RUNNING,MULTICAST>  mtu 1500\r\n        inet 192.168.1.240  netmask 255.255.255.0  broadcast 192.168.1.255\r\n        ether 00:15:5d:00:1a:2b  txqueuelen 1000  (Ethernet)\r\n"
-		case "uname":
-			if strings.Contains(arg, "-a") {
-				return "Linux ubuntu-srv 5.15.0-88-generic #98-Ubuntu SMP Mon Oct 2 15:18:56 UTC 2023 x86_64 x86_64 x86_64 GNU/Linux\r\n"
-			}
-			return "Linux\r\n"
-		case "help":
-			return "Supported commands: whoami, id, pwd, cd, ls, cat, wget, curl, ifconfig, ip, uname -a, help, exit\r\n"
-		default:
-			return fmt.Sprintf("bash: %s: command not found\r\n", baseCmd)
-		}
 	}
+	return ""
 }
 
 func init() {
@@ -565,13 +541,17 @@ func (s *SSHHoneypot) handleExec(channel ssh.Channel, cmd, username, srcIP strin
 	})
 
 	isWindows := strings.Contains(s.profile.Load().Name, "windows")
-	currentDir := "/root"
-	if username != "root" {
-		currentDir = "/home/" + username
+	if !isWindows {
+		// Without a PTY, sshd runs the command through bash -c and the
+		// client sees bare LF output and the real exit status.
+		sh := newSessionShell(s.profile.Load(), username, srcIP, srcPort, s.baseService.LogEvent, "ssh_command")
+		stdout, stderr := sh.RunSplit(cmd)
+		_, _ = channel.Write(stdout)
+		_, _ = channel.Stderr().Write(stderr)
+		_, _ = channel.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{uint32(sh.Status)}))
+		return
 	}
-	if isWindows {
-		currentDir = "C:\\Users\\" + username
-	}
+	currentDir := "C:\\Users\\" + username
 	for _, part := range strings.Split(cmd, ";") {
 		part = strings.TrimSpace(part)
 		if part == "" {

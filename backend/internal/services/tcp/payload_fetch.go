@@ -186,58 +186,13 @@ func storeCapturedPayload(srcIP, filename string, data []byte) string {
 	return path
 }
 
-// parseDownloadArgs extracts the target URL and output filename from a wget/curl argument string.
-func parseDownloadArgs(baseCmd, arg string) (rawURL, filename string) {
-	fields := strings.Fields(arg)
-	for _, f := range fields {
-		f = strings.Trim(f, `"'`)
-		if f == "" || strings.HasPrefix(f, "-") {
-			continue
-		}
-		if strings.Contains(f, "://") || rawURL == "" {
-			rawURL = f
-			if strings.Contains(f, "://") {
-				break
-			}
-		}
-	}
-	if rawURL != "" && !strings.Contains(rawURL, "://") {
-		rawURL = "http://" + rawURL
-	}
-
-	filename = "index.html"
-	if u, err := url.Parse(rawURL); err == nil {
-		if last := filepath.Base(u.Path); last != "" && last != "." && last != "/" {
-			filename = last
-		}
-	}
-	return rawURL, sanitizeFilename(filename)
-}
-
-// runDownloadCommand emulates wget/curl for the mock shells (SSH and Telnet).
-// It captures the remote payload safely, logs it, and returns the terminal output.
-func runDownloadCommand(
-	out io.Writer,
-	baseCmd, arg, srcIP string,
-	baseFields map[string]interface{},
-	logEvent func(eventType string, fields map[string]interface{}),
-	addVirtualFile func(name string, content []byte),
-) string {
-	if strings.TrimSpace(arg) == "" {
-		if baseCmd == "wget" {
-			return "wget: missing URL\r\n"
-		}
-		return "curl: no URL specified\r\n"
-	}
-
-	rawURL, filename := parseDownloadArgs(baseCmd, arg)
-	_, _ = fmt.Fprintf(out, "Connecting to %s... connected.\r\n", rawURL)
-
+// captureDownload fetches rawURL with the SSRF guards, stores and analyses
+// the payload, logs captured_payload or download_attempt, and returns the
+// number of bytes fetched (0 when nothing was fetched).
+func captureDownload(rawURL, filename, srcIP string, baseFields map[string]interface{}, logEvent func(eventType string, fields map[string]interface{})) int {
 	ctx, cancel := context.WithTimeout(context.Background(), payloadFetchTimeout)
 	data, status := fetchPayload(ctx, rawURL)
 	cancel()
-
-	_, _ = out.Write([]byte("HTTP request sent, awaiting response... 200 OK\r\n"))
 
 	storedPath := storeCapturedPayload(srcIP, filename, data)
 
@@ -263,13 +218,5 @@ func runDownloadCommand(
 		fields["summary"] = fmt.Sprintf("Download attempt of '%s' from %s (%s)", rawURL, srcIP, status)
 		logEvent("download_attempt", fields)
 	}
-
-	// Never expose real fetched content back to the attacker.
-	addVirtualFile(filename, fakeDownloadedScript)
-
-	size := len(data)
-	if size == 0 {
-		size = len(fakeDownloadedScript)
-	}
-	return fmt.Sprintf("Length: %d (application/octet-stream)\r\nSaving to: '%s'\r\n\r\n100%%[======================================>] %d  --.-KB/s   in 0.1s\r\n", size, filename, size)
+	return len(data)
 }

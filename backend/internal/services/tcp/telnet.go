@@ -174,6 +174,10 @@ func (t *TelnetHoneypot) handleClient(ctx context.Context, conn net.Conn) error 
 
 func (t *TelnetHoneypot) runTelnetShell(conn net.Conn, reader *bufio.Reader, username string, srcIP string, srcPort int) {
 	isWindows := strings.Contains(t.profile.Load().Name, "windows")
+	if !isWindows {
+		t.runLinuxShell(conn, reader, username, srcIP, srcPort)
+		return
+	}
 
 	var welcome string
 	if isWindows {
@@ -247,6 +251,40 @@ func (t *TelnetHoneypot) runTelnetShell(conn net.Conn, reader *bufio.Reader, use
 	}
 }
 
+// runLinuxShell is the Ubuntu bash behind a telnet login.
+func (t *TelnetHoneypot) runLinuxShell(conn net.Conn, reader *bufio.Reader, username, srcIP string, srcPort int) {
+	prof := t.profile.Load()
+	sh := newSessionShell(prof, username, srcIP, srcPort, t.baseService.LogEvent, "telnet_command")
+	sh.Interactive = true
+	write := func(b []byte) {
+		conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+		_, _ = conn.Write(b)
+	}
+	write(crlf([]byte(linuxMOTD(sh.P))))
+	for !sh.Exited {
+		write([]byte(sh.Prompt()))
+		conn.SetReadDeadline(time.Now().Add(300 * time.Second))
+		line, err := readLimitedLine(reader, maxLineLen)
+		if err != nil {
+			return
+		}
+		cmd := strings.TrimSpace(line)
+		if cmd == "" {
+			continue
+		}
+		t.baseService.LogEvent("telnet_command", map[string]interface{}{
+			"src_ip":   srcIP,
+			"src_port": srcPort,
+			"profile":  prof.Name,
+			"username": username,
+			"command":  cmd,
+			"cwd":      sh.Cwd,
+			"summary":  fmt.Sprintf("Telnet command executed by '%s': %s", username, cmd),
+		})
+		write(crlf(sh.Run(cmd)))
+	}
+}
+
 func (t *TelnetHoneypot) executeMockCommand(conn net.Conn, baseCmd, arg, username string, currentDir *string, isWindows bool, srcIP string, srcPort int) string {
 	if isWindows {
 		switch baseCmd {
@@ -290,72 +328,12 @@ func (t *TelnetHoneypot) executeMockCommand(conn net.Conn, baseCmd, arg, usernam
 		case "systeminfo":
 			return "Host Name:                 WIN-SRV2019\r\nOS Name:                   Microsoft Windows Server 2019 Standard\r\nOS Version:                10.0.17763 N/A Build 17763\r\nOS Manufacturer:           Microsoft Corporation\r\nOS Configuration:          Member Server\r\nOS Build Type:             Multiprocessor Free\r\nSystem Manufacturer:       VMware, Inc.\r\nSystem Model:              VMware Virtual Platform\r\nSystem Type:               x64-based PC\r\nProcessor(s):              1 Processor(s) Installed.\r\nBIOS Version:              VMware, Inc. VMW71.00V.13989454.B64.1906190538, 6/19/2019\r\nWindows Directory:         C:\\Windows\r\nSystem Directory:          C:\\Windows\\system32\r\nBoot Device:               \\Device\\HarddiskVolume1\r\nSystem Locale:             en-us;English (United States)\r\n"
 		case "help":
-			return "Supported commands: whoami, cd, dir, ls, type, cat, ipconfig, systeminfo, help, exit\r\n"
+			return windowsCmdHelp
 		default:
 			return fmt.Sprintf("'%s' is not recognized as an internal or external command,\r\noperable program or batch file.\r\n", baseCmd)
 		}
-	} else {
-		// Linux
-		switch baseCmd {
-		case "whoami":
-			return fmt.Sprintf("%s\r\n", username)
-		case "id":
-			if username == "root" {
-				return "uid=0(root) gid=0(root) groups=0(root)\r\n"
-			}
-			return fmt.Sprintf("uid=1000(%s) gid=1000(%s) groups=1000(%s)\r\n", username, username, username)
-		case "pwd":
-			return fmt.Sprintf("%s\r\n", *currentDir)
-		case "cd":
-			if arg == "" || arg == "~" {
-				if username == "root" {
-					*currentDir = "/root"
-				} else {
-					*currentDir = "/home/" + username
-				}
-				return ""
-			}
-			*currentDir = ResolveLinuxPath(*currentDir, arg)
-			return ""
-		case "ls", "dir":
-			if strings.Contains(*currentDir, "etc") {
-				return "passwd  group  hosts  resolv.conf\r\n"
-			}
-			filesList := []string{"Desktop", "Documents", "Downloads", "notes.txt"}
-			t.virtualFilesMu.Lock()
-			if userFiles, ok := t.virtualFiles[srcIP]; ok {
-				for name := range userFiles {
-					filesList = append(filesList, name)
-				}
-			}
-			t.virtualFilesMu.Unlock()
-			return strings.Join(filesList, "  ") + "\r\n"
-		case "cat":
-			if arg == "" {
-				return ""
-			}
-			if content, ok := t.getVirtualFileContent(srcIP, arg); ok {
-				return string(content) + "\r\n"
-			}
-			return GetMockFileContent(arg)
-		case "wget", "curl":
-			return runDownloadCommand(conn, baseCmd, arg, srcIP,
-				map[string]interface{}{"src_ip": srcIP, "src_port": srcPort, "profile": t.profile.Load().Name, "username": username},
-				t.baseService.LogEvent,
-				func(name string, content []byte) { t.addVirtualFile(srcIP, name, content) })
-		case "ifconfig", "ip":
-			return "eth0: flags=4163<UP,BROADCAST,RUNNING,MULTICAST>  mtu 1500\r\n        inet 192.168.1.240  netmask 255.255.255.0  broadcast 192.168.1.255\r\n        ether 00:15:5d:00:1a:2b  txqueuelen 1000  (Ethernet)\r\n"
-		case "uname":
-			if strings.Contains(arg, "-a") {
-				return "Linux ubuntu-srv 5.15.0-88-generic #98-Ubuntu SMP Mon Oct 2 15:18:56 UTC 2023 x86_64 x86_64 x86_64 GNU/Linux\r\n"
-			}
-			return "Linux\r\n"
-		case "help":
-			return "Supported commands: whoami, id, pwd, cd, ls, cat, wget, curl, ifconfig, ip, uname -a, help, exit\r\n"
-		default:
-			return fmt.Sprintf("bash: %s: command not found\r\n", baseCmd)
-		}
 	}
+	return ""
 }
 
 func init() {

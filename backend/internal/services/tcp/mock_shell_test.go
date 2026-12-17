@@ -24,25 +24,6 @@ func TestResolveWindowsPath(t *testing.T) {
 	}
 }
 
-func TestResolveLinuxPath(t *testing.T) {
-	tests := []struct {
-		current  string
-		target   string
-		expected string
-	}{
-		{"/var/log", "nginx", "/var/log/nginx"},
-		{"/var/log/nginx", "..", "/var/log"},
-		{"/home/user", "/etc/passwd", "/etc/passwd"},
-	}
-
-	for _, tt := range tests {
-		got := ResolveLinuxPath(tt.current, tt.target)
-		if got != tt.expected {
-			t.Errorf("ResolveLinuxPath(%q, %q) = %q; want %q", tt.current, tt.target, got, tt.expected)
-		}
-	}
-}
-
 func TestGetMockFileContent(t *testing.T) {
 	content := GetMockFileContent("/etc/passwd")
 	if content == "" || content == "Erişim reddedildi veya dosya okunamıyor.\r\n" {
