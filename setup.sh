@@ -150,6 +150,36 @@ else
   echo "✓ HONEYPOT_DECOY_DB_PASSWORD mevcut, korunuyor."
 fi
 
+# Yüksek etkileşimli sandbox: decoy'ların broker'a bağlanırken kullandığı jeton
+# ve Docker soketinin grubu (broker root olmadan yalnızca bu grupla erişir).
+if env_set_if_empty HONEYPOT_SANDBOX_TOKEN "$(gen_alnum 40)"; then
+  echo "✓ HONEYPOT_SANDBOX_TOKEN üretildi (decoy -> sandbox broker)."
+else
+  echo "✓ HONEYPOT_SANDBOX_TOKEN mevcut, korunuyor."
+fi
+if [[ -S /var/run/docker.sock ]]; then
+  DOCKER_SOCK_GID="$(stat -c '%g' /var/run/docker.sock)"
+  if [[ "$(env_get DOCKER_GID)" != "$DOCKER_SOCK_GID" ]]; then
+    env_set DOCKER_GID "$DOCKER_SOCK_GID"
+    echo "✓ DOCKER_GID=$DOCKER_SOCK_GID (Docker soketinin grubu) yazıldı."
+  fi
+else
+  echo "  Uyarı: /var/run/docker.sock bulunamadı; DOCKER_GID'i .env'e elle yazın." >&2
+fi
+if [[ -z "$(env_get HONEYPOT_SANDBOX_POLICY)" ]]; then
+  echo ""
+  echo "Sandbox: yem (breadcrumb) şifresiyle giren saldırgan, emüle shell yerine"
+  echo "ağı olmayan, kayıtlı, tek kullanımlık gerçek bir Ubuntu konteynerine alınır."
+  echo "Konteyner host çekirdeğini paylaşır; en güçlü yalıtım için gVisor (runsc) önerilir."
+  read -r -p "Sandbox açılsın mı? [Y/n]: " SANDBOX_ON
+  if [[ "${SANDBOX_ON:-y}" =~ ^[nN] ]]; then
+    env_set HONEYPOT_SANDBOX_POLICY off
+  else
+    env_set HONEYPOT_SANDBOX_POLICY breadcrumb
+  fi
+  echo "✓ HONEYPOT_SANDBOX_POLICY=$(env_get HONEYPOT_SANDBOX_POLICY)"
+fi
+
 # HONEYPOT_SECRET_KEY: 32 bayt hex. Not: backend henüz bu değişkeni okumuyor
 # (CSRF HMAC imzası için ayrılmış). Mevcut değer (eski Fernet biçimi dahil) korunur.
 if env_set_if_empty HONEYPOT_SECRET_KEY "$(gen_hex 32)"; then
@@ -301,6 +331,8 @@ echo "  HONEYPOT_AUTH_USERNAME   = $(env_get HONEYPOT_AUTH_USERNAME)"
 echo "  HONEYPOT_AUTH_PASSWORD   = $(mask "$(env_get HONEYPOT_AUTH_PASSWORD)")"
 echo "  POSTGRES_PASSWORD        = $(mask "$(env_get POSTGRES_PASSWORD)")"
 echo "  HONEYPOT_DECOY_DB_PASSWORD = $(mask "$(env_get HONEYPOT_DECOY_DB_PASSWORD)")"
+echo "  HONEYPOT_SANDBOX_TOKEN   = $(mask "$(env_get HONEYPOT_SANDBOX_TOKEN)")"
+echo "  HONEYPOT_SANDBOX_POLICY  = $(env_get HONEYPOT_SANDBOX_POLICY)"
 echo "  HONEYPOT_SECRET_KEY      = $(mask "$(env_get HONEYPOT_SECRET_KEY)")"
 echo "  HONEYPOT_TI_ABUSEIPDB_KEY= $(mask "$(env_get HONEYPOT_TI_ABUSEIPDB_KEY)")"
 echo "  HONEYPOT_TI_GREYNOISE_KEY= $(mask "$(env_get HONEYPOT_TI_GREYNOISE_KEY)")"

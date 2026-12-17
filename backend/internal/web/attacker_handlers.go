@@ -65,6 +65,7 @@ SELECT src_ip,
 	COUNT(*) FILTER (WHERE event_type = 'login_success'),
 	COUNT(*) FILTER (WHERE event_type = ANY($2)),
 	COUNT(*) FILTER (WHERE event_type = 'captured_payload'),
+	COUNT(*) FILTER (WHERE event_type = 'sandbox_started'),
 	-- classifier signals (see classify.go)
 	COUNT(DISTINCT details->>'password') FILTER (WHERE event_type IN ('login_attempt', 'credential_attempt')),
 	COUNT(*) FILTER (WHERE event_type = ANY($2) AND details->>'mode' = 'exec'),
@@ -91,6 +92,7 @@ type attackerSummary struct {
 	Logins        int64    `json:"logins"`
 	Commands      int64    `json:"commands"`
 	Payloads      int64    `json:"payloads"`
+	Sandboxes     int64    `json:"sandboxes"`
 	Class         string   `json:"class"`
 	ClassScore    int      `json:"class_score"`
 	ClassReasons  []string `json:"class_reasons"`
@@ -102,7 +104,7 @@ func scanAttackerSummary(row pgx.Row) (attackerSummary, error) {
 	var a attackerSummary
 	var first, last time.Time
 	err := row.Scan(&a.IP, &first, &last, &a.Events, &a.Sessions, &a.Services,
-		&a.LoginAttempts, &a.Logins, &a.Commands, &a.Payloads,
+		&a.LoginAttempts, &a.Logins, &a.Commands, &a.Payloads, &a.Sandboxes,
 		&a.signals.DistinctPasswords, &a.signals.ExecCommands, &a.signals.InteractiveCommands,
 		&a.signals.BreadcrumbUsed, &a.signals.BreadcrumbRead,
 		&a.signals.Keystrokes, &a.signals.BulkInputs, &a.signals.KeystrokeGapMs, &a.signals.ClientVersions)

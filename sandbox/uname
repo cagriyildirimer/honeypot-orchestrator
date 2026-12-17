@@ -1,0 +1,8 @@
+#!/bin/bash
+# Report the persona's kernel instead of the host's.
+out=$(/usr/lib/uname.real "$@") || exit $?
+r=$(/usr/lib/uname.real -r)
+v=$(/usr/lib/uname.real -v)
+out=${out//"$r"/5.15.0-88-generic}
+out=${out//"$v"/#98-Ubuntu SMP Mon Oct 2 15:18:56 UTC 2023}
+printf '%s\n' "$out"

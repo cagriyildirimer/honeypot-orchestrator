@@ -89,6 +89,8 @@ chmod 600 "$ENV_FILE"
   || die "HONEYPOT_AUTH_PASSWORD missing in .env. Run ./setup.sh."
 [[ -n "$(env_get HONEYPOT_DECOY_DB_PASSWORD)" ]] \
   || die "HONEYPOT_DECOY_DB_PASSWORD missing in .env (decoys now use their own append-only DB role). Run ./setup.sh: it keeps existing values and only adds missing ones."
+[[ -n "$(env_get HONEYPOT_SANDBOX_TOKEN)" && -n "$(env_get DOCKER_GID)" ]] \
+  || die "HONEYPOT_SANDBOX_TOKEN or DOCKER_GID missing in .env (sandbox broker). Run ./setup.sh: it keeps existing values and only adds missing ones."
 [[ -s "certs/panel.crt" && -s "certs/panel.key" ]] \
   || die "Panel TLS certificate missing (certs/panel.crt, certs/panel.key). Run ./setup.sh to create a self-signed pair or copy your own."
 

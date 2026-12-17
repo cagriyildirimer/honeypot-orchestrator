@@ -14,6 +14,13 @@ Proje Docker ile çalışır ve görev odaklı servislere ayrılmıştır:
   - Root olarak başlar, yalnızca volume sahipliğini düzeltir ve hemen uid 65534'e düşer; elinde yalnızca `NET_ADMIN` (iptables) ve `NET_BIND_SERVICE` (1024 altı portlar) kalır.
   - Postgres'e ayrı `honeypot_decoy` rolüyle bağlanır. Bu rol olay ve TTY kaydı **ekleyebilir** ama okuyamaz, değiştiremez, silemez; panel kullanıcılarını, oturumları, TI önbelleğini göremez; tablo oluşturamaz/silemez. Decoy süreci tamamen ele geçirilse bile kendi izini silemez ve panele sıçrayamaz.
   - SSH host anahtarları (RSA, ECDSA, Ed25519) `honeypot_state` volume'unda kalıcıdır; yeniden başlatmada değişip geri dönen saldırgana "host key changed" uyarısı vermez.
+- **`honeypot-sandbox`** (yüksek etkileşim): Yemden aldığı şifreyle giren saldırgan (varsayılan `HONEYPOT_SANDBOX_POLICY=breadcrumb`), emüle shell yerine **gerçek bir Ubuntu bash'ine** alınır. Konteyner aynı persona'yı taşır: hostname, kullanıcılar, kernel sürümü ve yem dosyaları aynıdır.
+  - Ağı yok, hiçbir Linux yetkisi yok, `no-new-privileges`; CPU, bellek, işlem (fork bomb), disk ve süre sınırlıdır.
+  - Aynı IP'nin pencereleri aynı kutuyu paylaşır; kutu son oturumdan 2 dakika sonra silinir.
+  - Her tuş TTY kaydına girer, komutlar `ssh_command` (`mode: sandbox`) olarak loglanır.
+  - Oturum sonunda değişen dosyalar listelenir (`sandbox_fs_changes`); bırakılan dosyalar analiz edilip `captured_payload` olarak saklanır. `wget`/`curl` ile denenen indirmeler honeypot tarafından güvenli şekilde ayrıca çekilir.
+  - Broker Docker soketini tutan tek servistir. Saldırgana açık değildir (yalnızca decoy'ların ulaşabildiği iç ağda, jetonla), root değildir (yalnızca docker grubuyla) ve veritabanına dokunmaz. Broker çökerse veya kapasite dolarsa saldırgan fark etmeden emüle shell'e düşer.
+  - Bilinen sınırlar: konteyner host çekirdeğini paylaşır, `/proc/version` gerçek çekirdeği gösterir; setuid araçlar (`crontab`, `sudo`) çalışmaz. En güçlü yalıtım için gVisor kurup `HONEYPOT_SANDBOX_RUNTIME=runsc` verin. Kapatmak için `HONEYPOT_SANDBOX_POLICY=off`.
 - **`honeypot-ti`**: Threat Intelligence (Tehdit İstihbaratı) işçisidir. Belirli aralıklarla veritabanındaki yeni IP adreslerini tarar; AbuseIPDB, GreyNoise, Tor Exit Node ve GeoIP veritabanları üzerinden saldırgan IP'lerini zenginleştirir. API anahtarı yoksa veya sorgu başarısız olursa skor uydurulmaz: Abuse skoru `N/A`, GreyNoise sınıfı `unknown` gösterilir. Sonuçlar 24 saat önbelleklenir; eksik kalan (hata alan ya da sonradan anahtar eklenen) kayıtlar 1 saat sonra yeniden sorgulanır.
 - **`postgres`**: Sistem state'ini, olay (event) loglarını, kullanıcı ayarlarını ve TI önbelleğini saklayan merkezi veritabanı sunucusudur.
 

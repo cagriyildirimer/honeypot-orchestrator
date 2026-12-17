@@ -101,10 +101,14 @@ func (s *SSHHoneypot) Start(ctx context.Context) error {
 			var srcPort int
 			fmt.Sscanf(srcPortStr, "%d", &srcPort)
 			passStr := string(password)
-			accepted := checkLogin(s.baseService, "SSH", s.profile.Load().Name, srcIP, srcPort, conn.User(), passStr).Accepted
-			if accepted {
+			d := checkLogin(s.baseService, "SSH", s.profile.Load().Name, srcIP, srcPort, conn.User(), passStr)
+			if d.Accepted {
 				// The accepted password is carried to login_success.
-				return &ssh.Permissions{Extensions: map[string]string{"password": passStr}}, nil
+				ext := map[string]string{"password": passStr}
+				if d.Breadcrumb != nil {
+					ext["breadcrumb"] = "1"
+				}
+				return &ssh.Permissions{Extensions: ext}, nil
 			}
 
 			return nil, fmt.Errorf("password rejected")
@@ -161,9 +165,16 @@ func (s *SSHHoneypot) handleRawConn(ctx context.Context, conn net.Conn) error {
 	dc.setAbsolute(start.Add(sshMaxSession))
 	defer sshConn.Close()
 
-	password := ""
+	password, breadcrumb := "", false
 	if sshConn.Permissions != nil {
 		password = sshConn.Permissions.Extensions["password"]
+		breadcrumb = sshConn.Permissions.Extensions["breadcrumb"] == "1"
+	}
+	// Linux personas only: the sandbox is an Ubuntu box.
+	useSandbox := !strings.Contains(s.profile.Load().Name, "windows") && sandboxConfig().Wants(breadcrumb)
+	sessionID := ""
+	if sess := s.baseService.SessionForConn(conn); sess != nil {
+		sessionID = sess.ID
 	}
 	if sess := s.baseService.SessionForConn(conn); sess != nil {
 		sess.SetAttr("username", sshConn.User())
@@ -209,18 +220,31 @@ func (s *SSHHoneypot) handleRawConn(ctx context.Context, conn net.Conn) error {
 			rec := services.NewTTYRecorder(80, 24, "", false)
 			rch := &recordedChannel{Channel: ch, rec: rec}
 			started := false
+			// Terminal state, forwarded to a sandbox when there is one.
+			resizeCh := make(chan [2]int, 8)
+			defer close(resizeCh)
+			pty, term, cols, rows := false, "", 80, 24
+			target := func(tty bool, command string) sandboxTarget {
+				return sandboxTarget{ch: rch, resize: resizeCh, user: sshConn.User(), srcIP: srcIP, srcPort: srcPort,
+					sessionID: sessionID, term: term, cols: cols, rows: rows, tty: tty, command: command}
+			}
 			for req := range reqs {
 				ok := false
 				switch req.Type {
 				case "pty-req":
 					ok = true
 					if pr, err := parsePtyRequest(req.Payload); err == nil {
-						rec.SetSize(int(pr.Columns), int(pr.Rows), sanitizeSSHField(pr.Term))
+						pty, term, cols, rows = true, sanitizeSSHField(pr.Term), int(pr.Columns), int(pr.Rows)
+						rec.SetSize(cols, rows, term)
 					}
 				case "window-change":
 					ok = true
 					if wc, err := parseWindowChange(req.Payload); err == nil {
 						rec.Resize(int(wc.Columns), int(wc.Rows))
+						select {
+						case resizeCh <- [2]int{int(wc.Columns), int(wc.Rows)}:
+						default:
+						}
 					}
 				case "shell", "exec":
 					// Only one shell or command per channel; a second one
@@ -233,13 +257,23 @@ func (s *SSHHoneypot) handleRawConn(ctx context.Context, conn net.Conn) error {
 				}
 				started = true
 				if req.Type == "shell" {
+					t := target(true, "")
 					go func() {
+						if useSandbox && s.runSandbox(t) {
+							s.baseService.SaveRecording(sess, rec, idx, "ssh sandbox shell")
+							return
+						}
 						s.handleSession(rch, sshConn.User(), srcIP, srcPort)
 						s.baseService.SaveRecording(sess, rec, idx, "ssh shell")
 					}()
 				} else {
 					cmd := parseExecCommand(req.Payload)
+					t := target(pty, cmd)
 					go func() {
+						if useSandbox && s.runSandbox(t) {
+							s.baseService.SaveRecording(sess, rec, idx, "ssh sandbox exec")
+							return
+						}
 						s.handleExec(rch, cmd, sshConn.User(), srcIP, srcPort)
 						s.baseService.SaveRecording(sess, rec, idx, "ssh exec")
 					}()

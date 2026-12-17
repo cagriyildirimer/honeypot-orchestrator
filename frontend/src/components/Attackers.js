@@ -307,7 +307,10 @@ function AttackerDetail(props) {
       h(MetricCard, { label: "Sessions", value: String(a.sessions), note: "TCP connections." }),
       h(MetricCard, { label: "Login Attempts", value: String(a.login_attempts), note: `${a.logins} succeeded.` }),
       h(MetricCard, { label: "Commands", value: String(a.commands), note: "Shell commands and queries." }),
-      h(MetricCard, { label: "Payloads", value: String(a.payloads), note: "Files captured." })
+      h(MetricCard, { label: "Payloads", value: String(a.payloads), note: "Files captured." }),
+      a.sandboxes > 0
+        ? h(MetricCard, { label: "Sandbox Sessions", value: String(a.sandboxes), note: "Real shells in a disposable box." })
+        : null
     ),
     h(
       "section",

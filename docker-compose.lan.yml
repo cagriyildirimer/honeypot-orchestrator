@@ -139,6 +139,10 @@ services:
       HONEYPOT_STATE_DIR: "/app/state"
       HONEYPOT_RUN_AS: "65534:65534"
       HONEYPOT_DB_MIGRATE: "false"
+      # High-interaction sandbox (see honeypot-sandbox below).
+      HONEYPOT_SANDBOX_ADDR: "honeypot-sandbox:7022"
+      HONEYPOT_SANDBOX_TOKEN: "${HONEYPOT_SANDBOX_TOKEN:?HONEYPOT_SANDBOX_TOKEN is not set in .env - run ./setup.sh}"
+      HONEYPOT_SANDBOX_POLICY: "${HONEYPOT_SANDBOX_POLICY:-breadcrumb}"
       HONEYPOT_DB_URL: "postgresql://honeypot_decoy:${HONEYPOT_DECOY_DB_PASSWORD:?HONEYPOT_DECOY_DB_PASSWORD is not set in .env - run ./setup.sh}@postgres:5432/honeypot"
       HONEYPOT_LAN_IP: "${HONEYPOT_LAN_IP:-}"
       # Standard decoy port overrides for LAN mode
@@ -170,10 +174,59 @@ services:
       a_macvlan:
         ipv4_address: "${HONEYPOT_LAN_IP:?Set HONEYPOT_LAN_IP to the reserved LAN IP for the container}"
       default:
+      sandbox_ctl:
     mem_limit: 768m
     cpus: 1.5
     pids_limit: 512
     restart: unless-stopped
+
+  # Sandbox broker: starts one disposable container per selected attacker
+  # session (no network, no capabilities, CPU/memory/pid/disk limits,
+  # deleted afterwards). It is the only service with the Docker socket, so it
+  # faces no attacker: it sits alone on an internal network that only the
+  # decoys can reach, authenticates them with a token and validates every
+  # request. It never touches the database.
+  honeypot-sandbox:
+    <<: *hardening
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: honeypot-sandbox-lan
+    depends_on:
+      sandbox-image:
+        condition: service_completed_successfully
+    user: "65534:65534"
+    group_add:
+      - "${DOCKER_GID:?DOCKER_GID is not set in .env - run ./setup.sh}"
+    read_only: true
+    tmpfs:
+      - /tmp:size=8m,mode=1777
+    environment:
+      HONEYPOT_ROLE: "sandbox-broker"
+      HONEYPOT_SANDBOX_LISTEN: ":7022"
+      HONEYPOT_SANDBOX_TOKEN: "${HONEYPOT_SANDBOX_TOKEN:?HONEYPOT_SANDBOX_TOKEN is not set in .env - run ./setup.sh}"
+      HONEYPOT_SANDBOX_IMAGE: "honeypot-sandbox:latest"
+      HONEYPOT_SANDBOX_RUNTIME: "${HONEYPOT_SANDBOX_RUNTIME:-}"
+      HONEYPOT_SANDBOX_MAX: "${HONEYPOT_SANDBOX_MAX:-3}"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks:
+      - sandbox_ctl
+    mem_limit: 128m
+    cpus: 0.5
+    pids_limit: 64
+    restart: unless-stopped
+
+  # Builds the image the sandboxes are created from, then exits.
+  sandbox-image:
+    <<: *hardening
+    build:
+      context: ./sandbox
+    image: honeypot-sandbox:latest
+    container_name: honeypot-sandbox-image-lan
+    command: ["/bin/true"]
+    network_mode: none
+    restart: "no"
 
   # TI worker: no decoys, no iptables -> unprivileged user, no caps, read-only rootfs.
   honeypot-ti:
@@ -240,6 +293,9 @@ volumes:
   honeypot_state:
 
 networks:
+  # Internal only: no route out, no published ports. Decoys -> broker.
+  sandbox_ctl:
+    internal: true
   a_macvlan:
     external: true
     name: "${HONEYPOT_LAN_NETWORK:-honeypot_lan_net}"

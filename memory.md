@@ -1,5 +1,33 @@
 # Honeypot Orchestrator - Memory & Next Steps
 
+## 2026-12-17 — G adımı (yüksek etkileşimli sandbox)
+
+- Akış: zayıf şifreyle giren saldırgan emüle shell'de kalır; yemden aldığı şifreyle (deploy, svc_backup, dbadmin) dönen kişi gerçek bir Ubuntu bash'ine alınır. Politika `HONEYPOT_SANDBOX_POLICY=breadcrumb|all|off`; yalnızca Linux persona'larında ve SSH'ta.
+- `internal/sandbox`:
+  - `protocol.go`: decoy ↔ broker çerçeveli protokol, istek doğrulama (kullanıcı listesi, hostname, yol, mod, boyut), `Home`.
+  - `docker.go`: SDK'sız, Unix soketi üzerinden Engine API (v1.44): create/start/exec+hijack/resize/changes/archive/remove.
+  - `broker.go`: IP başına bir kutu (en fazla 3 oturum, `HONEYPOT_SANDBOX_PER_IP`); global sınır `HONEYPOT_SANDBOX_MAX`. Kutu son oturumdan `GRACE` (2 dk) sonra siliniyor, `LIFETIME` (2 sa) sonra yeni oturum almıyor. Oturum başına watchdog: boşta kalma 10 dk, en uzun 30 dk, disk 200 MB. Rapor: docker diff (üst dizin gürültüsü ve değişmeyen yemler ayıklanıyor), yeni veya büyüyen dosyalar 2 MB / 20 dosya / 10 MB sınırıyla geri gönderiliyor.
+  - `client.go`: decoy tarafı; broker yoksa veya meşgulse `sandbox_unavailable` loglanıyor, emüle shell'e düşülüyor.
+- Decoy: `tcp/sandbox_bridge.go`. MOTD'yi kendisi basıyor, yem dosyalarını emüle VFS'den kopyalıyor (saldırganın orada yaptığı değişikliklerle). `lineCapture` ile komut satırları çıkarılıyor; Tab, geçmiş veya ok tuşu kullanılan satırlar `approximate` işaretli. Olaylar `session_id` ile açıkça yazılıyor.
+  - Olay tipleri: `sandbox_started`, `sandbox_ended`, `sandbox_fs_changes`, `sandbox_unavailable`; `captured_payload` (`source: sandbox`).
+- İmaj `sandbox/Dockerfile`:
+  - ubuntu:22.04; os-release 22.04.3'e çekildi; `uname` sarmalanıp persona kernel'ini gösteriyor.
+  - Kullanıcılar ve uid'ler emüle `/etc/passwd` ile aynı.
+  - PID 1, `sandbox/init.go` (yalnızca bekliyor ve zombi süreçleri topluyor; `ps`'te `/sbin/init`).
+  - ping'in dosya yetkisi kaldırıldı, setuid bitleri temizlendi.
+- Compose:
+  - `honeypot-sandbox` broker: uid 65534, `DOCKER_GID` grubu, salt-okunur FS, yalnızca `sandbox_ctl` (internal) ağında.
+  - `sandbox-image` imajı derleyip çıkıyor.
+  - `setup.sh` jetonu ve `DOCKER_GID`'i üretiyor, sandbox'ı açıp açmamayı soruyor; `update.sh` ikisini de şart koşuyor.
+- Panel: saldırgan sayfasında "Sandbox Sessions" kartı; API'de `sandboxes` alanı; ATT&CK'ta `sandbox_started` → T1021.004, T1059.004.
+- Gerçek Docker ile doğrulandı:
+  - Yem okundu, yemin şifresiyle sandbox'a girildi. Persona tutarlı: kernel, hostname, os-release, `/sbin/init`.
+  - Sandbox içinde CapEff, CapBnd, CapPrm 0; NoNewPrivs 1; seccomp açık; Docker soketi yok; ağ yalnızca lo; fork bomb pids sınırında kaldı.
+  - Bırakılan script yakalanıp "Unix Shell Script" olarak analiz edildi.
+  - İkinci pencere aynı dosyaları gördü; kutu bekleme süresinden sonra silindi.
+  - Yanlış jeton reddedildi; broker kapalıyken ve IP limiti dolunca emüle shell'e düşüldü.
+- Açık: Telnet sandbox'a bağlanmıyor (yalnızca SSH); gVisor bu makinede kurulu olmadığı için `runsc` ile test edilmedi; egress filtresi ve payload kotası (Faz 2) hâlâ açık.
+
 ## 2026-12-17 — F adımı (izolasyon, en az yetki, TLS)
 
 - Standart modda da panel ve decoy ayrıldı:

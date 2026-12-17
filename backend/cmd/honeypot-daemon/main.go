@@ -14,6 +14,7 @@ import (
 	"honeypot-orchestrator/backend/internal/database"
 	"honeypot-orchestrator/backend/internal/defense"
 	"honeypot-orchestrator/backend/internal/logger"
+	"honeypot-orchestrator/backend/internal/sandbox"
 	"honeypot-orchestrator/backend/internal/services"
 	_ "honeypot-orchestrator/backend/internal/services/tcp"
 	_ "honeypot-orchestrator/backend/internal/services/udp"
@@ -26,6 +27,13 @@ import (
 func main() {
 	configPath := flag.String("config", "config.yaml", "Path to config.yaml file")
 	flag.Parse()
+
+	// The sandbox broker is a separate role: it holds the Docker socket,
+	// faces no attacker and needs neither the config file nor the database.
+	if os.Getenv("HONEYPOT_ROLE") == "sandbox-broker" {
+		runSandboxBroker()
+		return
+	}
 
 	log.Println("Starting Go Honeypot Daemon (Faz 1)...")
 
@@ -172,5 +180,18 @@ func connectDB(appCfg *config.AppConfig) (*database.DB, error) {
 		}
 		log.Printf("Database not ready, retrying: %v\n", err)
 		time.Sleep(3 * time.Second)
+	}
+}
+
+func runSandboxBroker() {
+	log.Println("Starting sandbox broker...")
+	b, err := sandbox.NewBroker(sandbox.BrokerConfigFromEnv())
+	if err != nil {
+		log.Fatalf("Sandbox broker: %v\n", err)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := b.Run(ctx); err != nil {
+		log.Fatalf("Sandbox broker: %v\n", err)
 	}
 }
