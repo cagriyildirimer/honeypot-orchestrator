@@ -12,7 +12,7 @@ Hedef: hem iç ağ hem internet, en inandırıcı hali; bot toplamak değil, ger
 | B | SSH/Telnet TTY kaydı ve tekrar oynatma (zamanlamalı, silinen tuşlar dahil) | Tamam |
 | C | Saldırgan sayfası ve zaman çizelgesi (MITRE etiketli) | Tamam |
 | D | Bot/insan sınıflandırması, dashboard'da varsayılan "gerçek saldırılar" görünümü | |
-| E | Yem (breadcrumb) tabanlı giriş kapısı; persona tutarlılığı (sabit NTLM challenge, "2. denemede her parola", `help` izleri) | |
+| E | Yem (breadcrumb) tabanlı giriş kapısı; persona tutarlılığı (sabit NTLM challenge, "2. denemede her parola", `help` izleri) || Tamam |
 | F | İzolasyon (aşağıdaki Faz 2) | |
 | G | Yüksek etkileşimli, tek kullanımlık, kayıtlı sandbox | |
 

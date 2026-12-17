@@ -1,5 +1,21 @@
 # Honeypot Orchestrator - Memory & Next Steps
 
+## 2026-12-17 — E adımı tamam (giriş kapısı, yemler, persona)
+
+- Ortak kimlik politikası: `services/credentials.go` ve `tcp/login.go`. SSH, Telnet ve FTP kullanıyor; MSSQL ve LDAP'ta yem kullanımı yalnızca işaretleniyor.
+  - "2. denemede her şifre" kuralı ve IP başına sayaçlar kaldırıldı.
+  - Telnet'te login(1) gibi bağlantı başına 3 deneme var.
+- Yemler: deploy, svc_backup ve dbadmin hesapları.
+  - Şifreler `system_settings.breadcrumb_seed` tohumundan HMAC ile türetiliyor.
+  - Yerleri: `/root/.bash_history`, `/var/www/html/.env`, `/home/ubuntu/notes.txt` ve FTP `backup.conf`.
+  - Olaylar: `breadcrumb_read` (oturumda dosya başına bir kez) ve `breadcrumb_used`. MITRE: T1552.001 ve T1078/T1021.
+- Ortam değişkenleri: `HONEYPOT_LOGIN_POLICY=weak|breadcrumb`, `HONEYPOT_WEAK_CREDENTIALS`.
+- SMB/NetBIOS:
+  - NTLM challenge her el sıkışmada rastgele, loglanan değer gönderilenle aynı.
+  - Server GUID hostname'den türetiliyor; profildeki sabitler silindi.
+- FTP dosyaları persona'ya uygun hale getirildi; Türkçe sabit içerik kaldırıldı.
+- Yem hesapları `/etc/passwd` ve `/etc/group`'ta var; `id` uid'yi oradan okuyor.
+
 ## 2026-12-17 — E adımı, 1. parça (inandırıcı Linux shell)
 
 - SSH ve Telnet'teki Linux taklit shell'i tamamen yeniden yazıldı (`services/tcp/shell_*.go`):
