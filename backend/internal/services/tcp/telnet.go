@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"strings"
 	"sync"
@@ -88,14 +89,15 @@ func (t *TelnetHoneypot) SetProfile(prof *profiles.HoneypotProfile) {
 }
 
 func (t *TelnetHoneypot) handleClient(ctx context.Context, conn net.Conn) error {
-	// Line-mode telnet clients echo locally, so typed input is part of what
-	// the attacker saw; the recording says so in its header.
-	rec := services.NewTTYRecorder(80, 24, "", true)
+	// The server echoes (character mode), so the recording's output is
+	// what the attacker saw; input is recorded without telnet commands.
+	rec := services.NewTTYRecorder(80, 24, "", false)
 	sess := t.baseService.SessionForConn(conn)
 	title := "telnet"
 	defer func() { t.baseService.SaveRecording(sess, rec, 0, title) }()
 	rawConn := conn
-	conn = &recordedConn{Conn: conn, rec: rec}
+	rc := &recordedConn{Conn: conn, rec: rec}
+	rc.skipInput.Store(true)
 
 	remoteAddr := conn.RemoteAddr()
 	tcpAddr, ok := remoteAddr.(*net.TCPAddr)
@@ -110,13 +112,36 @@ func (t *TelnetHoneypot) handleClient(ctx context.Context, conn net.Conn) error 
 		"src_port": srcPort,
 	})
 
-	reader := bufio.NewReader(conn)
-	telnetProf := t.profile.Load().Telnet
-
-	conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-	if _, err := conn.Write([]byte(telnetProf.Banner)); err != nil {
-		return err
+	prof := t.profile.Load()
+	isWindows := strings.Contains(prof.Name, "windows")
+	tio := newTelnetIO(bufio.NewReader(rc), rawConn, rc)
+	tio.record = rec.Input
+	flavor := linuxTelnetd
+	if isWindows {
+		flavor = windowsTelnetd
 	}
+	tio.negotiate(rawConn, flavor)
+	if tio.cols > 0 && tio.rows > 0 {
+		rec.SetSize(tio.cols, tio.rows, tio.term)
+	}
+	term := newTelnetTerm(tio, rawConn)
+	term.win = newTermInfo(tio.term, tio.cols, tio.rows)
+	tio.onResize = func(c, r int) {
+		rec.Resize(c, r)
+		term.win.set("", c, r)
+	}
+	t.baseService.LogEvent("telnet_negotiation", map[string]interface{}{
+		"src_ip":   srcIP,
+		"src_port": srcPort,
+		"term":     tio.term,
+		"cols":     tio.cols,
+		"rows":     tio.rows,
+		"options":  len(tio.answered),
+		"summary":  telnetClientSummary(tio),
+	})
+
+	telnetProf := prof.Telnet
+	term.write([]byte(telnetProf.Banner))
 
 	// Like login(1): three tries per connection, then the line drops.
 	loginPrompt := telnetProf.Banner
@@ -125,65 +150,72 @@ func (t *TelnetHoneypot) handleClient(ctx context.Context, conn net.Conn) error 
 	}
 	for try := 0; try < 3; try++ {
 		if try > 0 {
-			conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-			if _, err := conn.Write([]byte(telnetProf.LoginFailedResponse + loginPrompt)); err != nil {
-				return err
-			}
+			term.write([]byte(telnetProf.LoginFailedResponse + loginPrompt))
 		}
-		conn.SetReadDeadline(time.Now().Add(60 * time.Second))
-		usernameLine, err := readLimitedLine(reader, maxLineLen)
-		if err != nil {
+		username, err := term.readLine(true, maxLineLen, 60*time.Second)
+		if err == errTelnetInterrupt {
+			continue
+		} else if err != nil {
 			return err
 		}
-		username := strings.TrimSpace(usernameLine)
+		username = strings.TrimSpace(username)
 
-		conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-		if _, err := conn.Write([]byte(telnetProf.PasswordPrompt)); err != nil {
+		term.write([]byte(telnetProf.PasswordPrompt))
+		password, err := term.readLine(false, maxLineLen, 60*time.Second)
+		if err == errTelnetInterrupt {
+			continue
+		} else if err != nil {
 			return err
 		}
-		conn.SetReadDeadline(time.Now().Add(60 * time.Second))
-		passwordLine, err := readLimitedLine(reader, maxLineLen)
-		if err != nil {
-			return err
-		}
-		password := strings.TrimSpace(passwordLine)
+		password = strings.TrimSpace(password)
 
-		if d := checkLogin(t.baseService, "Telnet", t.profile.Load().Name, srcIP, srcPort, username, password); d.Accepted {
+		if d := checkLogin(t.baseService, "Telnet", prof.Name, srcIP, srcPort, username, password); d.Accepted {
 			t.baseService.LogEvent("login_success", map[string]interface{}{
 				"src_ip":   srcIP,
 				"src_port": srcPort,
-				"profile":  t.profile.Load().Name,
+				"profile":  prof.Name,
 				"username": username,
 				"password": password,
 				"summary":  fmt.Sprintf("Telnet Authentication succeeded for user '%s'", username),
 			})
-			prof := t.profile.Load()
+			prof = t.profile.Load()
 			if !strings.Contains(prof.Name, "windows") && sandboxConfig().Wants(d.Breadcrumb != nil) {
 				sessionID := ""
 				if sess != nil {
 					sessionID = sess.ID
 				}
-				var ok bool
-				if reader, ok = t.runSandbox(conn, rawConn, rec, reader, prof, username, srcIP, srcPort, sessionID); ok {
+				if t.runSandbox(term, rawConn, rec, prof, username, srcIP, srcPort, sessionID) {
 					title = "telnet sandbox shell"
 					return nil
 				}
 			}
-			t.runTelnetShell(conn, reader, username, srcIP, srcPort)
+			t.runTelnetShell(term, username, srcIP, srcPort)
 			return nil
 		}
 	}
-	conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-	_, _ = conn.Write([]byte(telnetProf.LoginFailedResponse))
+	term.write([]byte(telnetProf.LoginFailedResponse))
 	return nil
 }
 
-// runSandbox gives a selected telnet login a real bash in a sandbox. When
-// none can be opened it returns false and a reader for the emulated shell
-// (the client is back in line mode).
-func (t *TelnetHoneypot) runSandbox(conn, rawConn net.Conn, rec *services.TTYRecorder, reader *bufio.Reader,
-	prof *profiles.HoneypotProfile, username, srcIP string, srcPort int, sessionID string) (*bufio.Reader, bool) {
-	tio := newTelnetIO(reader, rawConn, conn)
+// telnetClientSummary describes the client from its negotiation: a full
+// telnet client answers everything, Mirai-style bots refuse all but NAWS,
+// raw sockets answer nothing.
+func telnetClientSummary(tio *telnetIO) string {
+	switch {
+	case len(tio.answered) == 0:
+		return "Telnet client did not negotiate (raw socket or simple script)"
+	case tio.term != "":
+		return fmt.Sprintf("Telnet client negotiated: terminal %s, window %dx%d", tio.term, tio.cols, tio.rows)
+	default:
+		return fmt.Sprintf("Telnet client negotiated without a terminal type (window %dx%d), typical of bots", tio.cols, tio.rows)
+	}
+}
+
+// runSandbox gives a selected telnet login a real bash in a sandbox. It
+// returns false, having written nothing, when none could be opened.
+func (t *TelnetHoneypot) runSandbox(term *telnetTerm, rawConn net.Conn, rec *services.TTYRecorder,
+	prof *profiles.HoneypotProfile, username, srcIP string, srcPort int, sessionID string) bool {
+	tio := term.tio
 	// The input goroutine may still deliver a NAWS after the session
 	// ended: never send on the closed channel.
 	resizeCh := make(chan [2]int, 8)
@@ -195,22 +227,14 @@ func (t *TelnetHoneypot) runSandbox(conn, rawConn net.Conn, rec *services.TTYRec
 		close(resizeCh)
 		resizeMu.Unlock()
 	}()
-	// Record what the attacker typed, not the telnet commands around it.
-	rc, _ := conn.(*recordedConn)
-	if rc != nil {
-		rc.skipInput.Store(true)
-		tio.record = rec.Input
-	}
-	tio.startCharMode(rawConn, 1500*time.Millisecond)
-	cols, rows, term := tio.cols, tio.rows, tio.term
+	cols, rows, termName := tio.cols, tio.rows, tio.term
 	if cols <= 0 || rows <= 0 {
 		cols, rows = 80, 24
 	}
-	if term == "" || term == "unknown" {
-		term = "xterm"
+	if termName == "" || termName == "unknown" {
+		termName = "xterm"
 	}
-	rec.SetLocalEcho(false)
-	rec.SetSize(cols, rows, term)
+	prevResize := tio.onResize
 	tio.onResize = func(c, r int) {
 		rec.Resize(c, r)
 		resizeMu.Lock()
@@ -224,7 +248,7 @@ func (t *TelnetHoneypot) runSandbox(conn, rawConn net.Conn, rec *services.TTYRec
 		}
 	}
 	tgt := sandboxTarget{
-		in: tio, out: tio, errOut: tio,
+		in: term.br, out: tio, errOut: tio,
 		finish:      func(int) { _ = rawConn.Close() },
 		recordInput: rec.Input,
 		cmdEvent:    "telnet_command",
@@ -232,62 +256,30 @@ func (t *TelnetHoneypot) runSandbox(conn, rawConn net.Conn, rec *services.TTYRec
 		profile:     prof,
 		resize:      resizeCh,
 		user:        username, srcIP: srcIP, srcPort: srcPort, sessionID: sessionID,
-		term: term, cols: cols, rows: rows, tty: true,
+		term: termName, cols: cols, rows: rows, tty: true,
 	}
 	if runSandbox(tgt) {
-		return reader, true
+		return true
 	}
-	tio.stopCharMode()
-	rec.SetLocalEcho(true)
-	if rc != nil {
-		tio.record = nil
-		rc.skipInput.Store(false)
-	}
-	return bufio.NewReader(tio), false
+	tio.onResize = prevResize
+	return false
 }
 
-func (t *TelnetHoneypot) runTelnetShell(conn net.Conn, reader *bufio.Reader, username string, srcIP string, srcPort int) {
-	isWindows := strings.Contains(t.profile.Load().Name, "windows")
-	if !isWindows {
-		t.runLinuxShell(conn, reader, username, srcIP, srcPort)
+func (t *TelnetHoneypot) runTelnetShell(term *telnetTerm, username string, srcIP string, srcPort int) {
+	if !strings.Contains(t.profile.Load().Name, "windows") {
+		t.runLinuxShell(term, username, srcIP, srcPort)
 		return
 	}
 
-	var welcome string
-	if isWindows {
-		welcome = "\r\nMicrosoft Windows [Version 10.0.17763.379]\r\n(c) 2018 Microsoft Corporation. Tüm hakları saklıdır.\r\n\r\n"
-	} else {
-		welcome = fmt.Sprintf("\r\nWelcome to Ubuntu 22.04 LTS (GNU/Linux 5.15.0-88-generic x86_64)\r\n\r\nLast login: Wed Jun  3 10:14:22 2026 from %s\r\n", srcIP)
-	}
-
-	_, _ = conn.Write([]byte(welcome))
-
-	currentDir := "/root"
-	if username != "root" {
-		currentDir = "/home/" + username
-	}
-	if isWindows {
-		currentDir = "C:\\Users\\" + username
-	}
+	term.write([]byte("\r\nMicrosoft Windows [Version 10.0.17763.379]\r\n(c) 2018 Microsoft Corporation. Tüm hakları saklıdır.\r\n\r\n"))
+	currentDir := "C:\\Users\\" + username
 
 	for {
-		var prompt string
-		if isWindows {
-			prompt = fmt.Sprintf("%s>", currentDir)
-		} else {
-			suffix := "$ "
-			if username == "root" {
-				suffix = "# "
-			}
-			prompt = fmt.Sprintf("%s@ubuntu-srv:%s%s", username, currentDir, suffix)
-		}
-
-		conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-		_, _ = conn.Write([]byte(prompt))
-
-		conn.SetReadDeadline(time.Now().Add(300 * time.Second))
-		line, err := readLimitedLine(reader, maxLineLen)
-		if err != nil {
+		term.write([]byte(currentDir + ">"))
+		line, err := term.readLine(true, maxLineLen, 300*time.Second)
+		if err == errTelnetInterrupt {
+			continue
+		} else if err != nil {
 			break
 		}
 
@@ -311,35 +303,30 @@ func (t *TelnetHoneypot) runTelnetShell(conn net.Conn, reader *bufio.Reader, use
 		if len(parts) > 1 {
 			arg = parts[1]
 		}
-
 		if baseCmd == "exit" || baseCmd == "quit" {
-			_, _ = conn.Write([]byte("logout\r\n"))
 			break
 		}
-
-		response := t.executeMockCommand(conn, baseCmd, arg, username, &currentDir, isWindows, srcIP, srcPort)
-		if response != "" {
-			conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-			_, _ = conn.Write([]byte(response))
+		if response := t.executeMockCommand(baseCmd, arg, username, &currentDir, srcIP); response != "" {
+			term.write([]byte(response))
 		}
 	}
 }
 
 // runLinuxShell is the Ubuntu bash behind a telnet login.
-func (t *TelnetHoneypot) runLinuxShell(conn net.Conn, reader *bufio.Reader, username, srcIP string, srcPort int) {
+func (t *TelnetHoneypot) runLinuxShell(term *telnetTerm, username, srcIP string, srcPort int) {
 	prof := t.profile.Load()
-	sh := newSessionShell(prof, username, srcIP, srcPort, t.baseService.LogEvent, "telnet_command")
+	sh := newSessionShell(prof, username, srcIP, srcPort, t.baseService.LogEvent, "telnet_command", term.win)
 	sh.Interactive = true
-	write := func(b []byte) {
-		conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-		_, _ = conn.Write(b)
-	}
-	write(crlf([]byte(linuxMOTD(sh.P))))
+	term.write(crlf([]byte(linuxMOTD(sh.P))))
 	for !sh.Exited {
-		write([]byte(sh.Prompt()))
-		conn.SetReadDeadline(time.Now().Add(300 * time.Second))
-		line, err := readLimitedLine(reader, maxLineLen)
-		if err != nil {
+		term.write([]byte(sh.Prompt()))
+		line, err := term.readLine(true, maxLineLen, 300*time.Second)
+		if err == errTelnetInterrupt {
+			continue
+		} else if err == io.EOF {
+			term.write([]byte("logout\r\n"))
+			return
+		} else if err != nil {
 			return
 		}
 		cmd := strings.TrimSpace(line)
@@ -355,12 +342,12 @@ func (t *TelnetHoneypot) runLinuxShell(conn net.Conn, reader *bufio.Reader, user
 			"cwd":      sh.Cwd,
 			"summary":  fmt.Sprintf("Telnet command executed by '%s': %s", username, cmd),
 		})
-		write(crlf(sh.Run(cmd)))
+		term.write(crlf(sh.Run(cmd)))
 	}
 }
 
-func (t *TelnetHoneypot) executeMockCommand(conn net.Conn, baseCmd, arg, username string, currentDir *string, isWindows bool, srcIP string, srcPort int) string {
-	if isWindows {
+func (t *TelnetHoneypot) executeMockCommand(baseCmd, arg, username string, currentDir *string, srcIP string) string {
+	{
 		switch baseCmd {
 		case "whoami":
 			return fmt.Sprintf("win-srv2019\\%s\r\n", username)
@@ -407,7 +394,6 @@ func (t *TelnetHoneypot) executeMockCommand(conn net.Conn, baseCmd, arg, usernam
 			return fmt.Sprintf("'%s' is not recognized as an internal or external command,\r\noperable program or batch file.\r\n", baseCmd)
 		}
 	}
-	return ""
 }
 
 func init() {

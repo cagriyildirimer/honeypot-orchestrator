@@ -41,7 +41,7 @@ func linuxFSFor(p linuxPersona, srcIP string) *VFS {
 // newSessionShell builds the emulated bash for one login. logEvent and
 // commandEvent receive nested commands and download captures.
 func newSessionShell(prof *profiles.HoneypotProfile, user, srcIP string, srcPort int,
-	logEvent func(string, map[string]interface{}), commandEvent string) *LinuxShell {
+	logEvent func(string, map[string]interface{}), commandEvent string, win *termInfo) *LinuxShell {
 	p := linuxPersonaFor(prof)
 	sh := NewLinuxShell(p, linuxFSFor(p, srcIP), user, srcIP, srcPort)
 	name := ""
@@ -51,6 +51,17 @@ func newSessionShell(prof *profiles.HoneypotProfile, user, srcIP string, srcPort
 	sh.LogEvent = logEvent
 	sh.CommandEvent = commandEvent
 	sh.BaseFields = map[string]interface{}{"src_ip": srcIP, "src_port": srcPort, "profile": name, "username": user}
+	if win != nil {
+		sh.Win = win
+		if term, _, _ := win.get(); term != "" {
+			sh.Vars["TERM"] = term
+		}
+	}
+	if commandEvent != "ssh_command" {
+		// Only an SSH login sets these; a telnet shell with them is a tell.
+		delete(sh.Vars, "SSH_CLIENT")
+		delete(sh.Vars, "SSH_CONNECTION")
+	}
 	return sh
 }
 

@@ -39,6 +39,16 @@ Proje Docker ile çalışır ve görev odaklı servislere ayrılmıştır:
 
 Profil değişimi panelden tek tuşla atomik olarak yapılır. Bir servis başlatılamazsa orkestratör önceki profil durumuna güvenli şekilde geri döner (rollback).
 
+## 📟 Telnet ve IoT Botnetleri
+
+- Telnet, gerçek telnetd gibi bağlantının başında seçenek görüşmesi yapar (Linux: TTYPE, TSPEED, XDISPLOC, NEW-ENVIRON; Windows: tlntsvr dizisi). Oturum karakter modunda ve sunucu yankısıyla çalışır; backspace, ^C ve ^U gerçek terminaldeki gibi işler.
+- İstemcinin terminal tipi ve pencere boyutu kabuğa geçer (`$TERM`, `stty size`). Görüşmenin kendisi `telnet_negotiation` olayı olarak loglanır: tam istemci mi, Mirai tarzı bot mu, ham soket mi?
+- Mirai ve türevlerinin akışı sonuna kadar çalışır:
+  - `/bin/busybox ECCHI` probu `applet not found` alır.
+  - `cat /bin/echo` gerçek bir x86-64 ELF başlığı döndürür, böylece bot mimariyi seçebilir.
+  - `echo -ne '\x..' >> dosya` ile yeniden kurulan ikili, çalıştırıldığında `captured_payload` (`source: shell_drop`) olarak yakalanır ve saklanır.
+  - `tftp` denemeleri adresleriyle kaydedilir ama çekilmez.
+
 ## 🕸️ Ağ Ayarları ve Kimlik Taklidi (Network Tuning)
 
 Orkestratör, uygulanan profile göre konteynerin ağ ad alanında (network namespace) çekirdek parametrelerini değiştirerek TCP/IP parmak izi (fingerprint) taklidi gerçekleştirir:

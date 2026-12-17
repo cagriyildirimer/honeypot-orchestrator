@@ -80,7 +80,7 @@ func linuxBaseFS(p linuxPersona) vfsBase {
 
 // linuxBinaries are the commands `which` finds and `ls /usr/bin` lists.
 var linuxBinaries = []string{
-	"apt", "apt-get", "awk", "base64", "bash", "cat", "chattr", "chmod", "chown", "cp", "crontab",
+	"apt", "apt-get", "awk", "base64", "bash", "busybox", "cat", "chattr", "chmod", "chown", "cp", "crontab",
 	"curl", "cut", "date", "df", "dmesg", "du", "echo", "env", "free", "grep", "gzip", "head",
 	"hostname", "id", "ip", "kill", "last", "less", "ln", "ls", "lsb_release", "lscpu", "mkdir",
 	"mv", "nano", "nc", "netstat", "nohup", "nproc", "passwd", "perl", "ping", "pkill", "ps",
@@ -106,7 +106,7 @@ func buildLinuxBaseFS(p linuxPersona) vfsBase {
 	b.dir("/home/ubuntu", 0750, "ubuntu")
 
 	for _, bin := range linuxBinaries {
-		b.file("/usr/bin/"+bin, 0755, "root", "\x7fELF\x02\x01\x01")
+		b.file("/usr/bin/"+bin, 0755, "root", string(elfStub(bin)))
 	}
 
 	b.file("/etc/hostname", 0644, "root", p.Hostname+"\n")

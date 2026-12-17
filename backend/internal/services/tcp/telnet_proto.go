@@ -10,13 +10,14 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
-// Telnet protocol (RFC 854) for the sandbox: a real bash needs character
-// mode, so the server takes over echo (WILL ECHO, WILL SGA) and asks for
-// the window size (NAWS, RFC 1073) and terminal type (RFC 1091), as
-// telnetd does. Commands are stripped from the input, 0xFF is escaped in
-// the output.
+// Telnet protocol (RFC 854) as a real telnetd speaks it. A server that
+// sends no option negotiation at all is a well-known honeypot tell, and
+// bots such as Mirai answer the negotiation before they look for the login
+// prompt. The session runs in character mode with server-side echo, like
+// telnetd on a pty: the line discipline (echo, backspace, ^C, ^U) is ours.
 
 const (
 	tnSE   = 240
@@ -28,11 +29,53 @@ const (
 	tnDONT = 254
 	tnIAC  = 255
 
-	tnOptEcho  = 1
-	tnOptSGA   = 3
-	tnOptTType = 24
-	tnOptNAWS  = 31
+	tnOptBinary   = 0
+	tnOptEcho     = 1
+	tnOptSGA      = 3
+	tnOptStatus   = 5
+	tnOptTType    = 24
+	tnOptNAWS     = 31
+	tnOptTSpeed   = 32
+	tnOptLFlow    = 33
+	tnOptXDispLoc = 35
+	tnOptAuth     = 37
+	tnOptNewEnv   = 39
 )
+
+// telnetFlavor is the negotiation of one telnet server implementation.
+type telnetFlavor struct {
+	// first is sent on connect and answered before the second batch.
+	first, second []byte
+	// we offer (WILL) these; a client DO for them needs no reply.
+	offer map[byte]bool
+	// we ask (DO) for these; a client WILL for them needs no DONT.
+	ask map[byte]bool
+}
+
+func opts(b ...byte) map[byte]bool {
+	m := make(map[byte]bool, len(b))
+	for _, o := range b {
+		m[o] = true
+	}
+	return m
+}
+
+// linuxTelnetd is what Linux telnetd (netkit/inetutils, as on Ubuntu) sends.
+var linuxTelnetd = telnetFlavor{
+	first: []byte{tnIAC, tnDO, tnOptTType, tnIAC, tnDO, tnOptTSpeed, tnIAC, tnDO, tnOptXDispLoc, tnIAC, tnDO, tnOptNewEnv},
+	second: []byte{tnIAC, tnWILL, tnOptSGA, tnIAC, tnDO, tnOptEcho, tnIAC, tnDO, tnOptNAWS, tnIAC, tnWILL, tnOptStatus,
+		tnIAC, tnDO, tnOptLFlow, tnIAC, tnWILL, tnOptEcho},
+	offer: opts(tnOptSGA, tnOptStatus, tnOptEcho),
+	ask:   opts(tnOptTType, tnOptTSpeed, tnOptXDispLoc, tnOptNewEnv, tnOptEcho, tnOptNAWS, tnOptLFlow),
+}
+
+// windowsTelnetd is the Windows Telnet Server (tlntsvr).
+var windowsTelnetd = telnetFlavor{
+	first: []byte{tnIAC, tnDO, tnOptAuth, tnIAC, tnWILL, tnOptEcho, tnIAC, tnWILL, tnOptSGA, tnIAC, tnDO, tnOptNewEnv,
+		tnIAC, tnDO, tnOptNAWS, tnIAC, tnDO, tnOptBinary, tnIAC, tnWILL, tnOptBinary},
+	offer: opts(tnOptEcho, tnOptSGA, tnOptBinary),
+	ask:   opts(tnOptAuth, tnOptNewEnv, tnOptNAWS, tnOptBinary),
+}
 
 type telnetIO struct {
 	r   *bufio.Reader
@@ -40,9 +83,8 @@ type telnetIO struct {
 	out io.Writer // data (recorded)
 	wmu sync.Mutex
 
-	// charMode: Enter arrives as CR LF or CR NUL and a pty wants CR.
-	charMode bool
-	pending  []byte
+	flavor  telnetFlavor
+	pending []byte
 
 	state  int
 	sb     []byte
@@ -52,12 +94,12 @@ type telnetIO struct {
 	onResize   func(cols, rows int)
 	cols, rows int
 	term       string
-	gotNAWS    bool
+	answered   map[byte]bool // options the client answered
 	ttypeDone  bool
 }
 
 func newTelnetIO(r *bufio.Reader, raw net.Conn, out io.Writer) *telnetIO {
-	return &telnetIO{r: r, raw: raw, out: out}
+	return &telnetIO{r: r, raw: raw, out: out, flavor: linuxTelnetd, answered: map[byte]bool{}}
 }
 
 func (t *telnetIO) control(b ...byte) {
@@ -67,7 +109,7 @@ func (t *telnetIO) control(b ...byte) {
 	_, _ = t.raw.Write(b)
 }
 
-// Write sends shell output, escaping IAC.
+// Write sends terminal output, escaping IAC.
 func (t *telnetIO) Write(p []byte) (int, error) {
 	data := p
 	if bytes.IndexByte(p, tnIAC) >= 0 {
@@ -81,6 +123,7 @@ func (t *telnetIO) Write(p []byte) (int, error) {
 	}
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
+	_ = t.raw.SetWriteDeadline(time.Now().Add(10 * time.Second))
 	if _, err := t.out.Write(data); err != nil {
 		return 0, err
 	}
@@ -111,7 +154,8 @@ func (t *telnetIO) readParsed(p []byte) (int, error) {
 	}
 }
 
-// parse appends the data bytes of in to out (never longer than in).
+// parse appends the data bytes of in to out (never longer than in). Enter
+// arrives as CR LF or CR NUL; the terminal wants one CR.
 func (t *telnetIO) parse(in, out []byte) []byte {
 	for _, b := range in {
 		switch t.state {
@@ -124,7 +168,7 @@ func (t *telnetIO) parse(in, out []byte) []byte {
 				t.skipLF = false
 				continue
 			}
-			t.skipLF = t.charMode && b == '\r'
+			t.skipLF = b == '\r'
 			out = append(out, b)
 		case 1:
 			t.state = 0
@@ -135,7 +179,7 @@ func (t *telnetIO) parse(in, out []byte) []byte {
 				t.state = 10 + int(b-tnWILL) // 10 WILL, 11 WONT, 12 DO, 13 DONT
 			case b == tnSB:
 				t.state, t.sb = 3, t.sb[:0]
-			case b == tnIP && t.charMode:
+			case b == tnIP:
 				out = append(out, 0x03) // Interrupt Process is ^C
 			}
 		case 3:
@@ -165,25 +209,29 @@ func (t *telnetIO) parse(in, out []byte) []byte {
 	return out
 }
 
+// option answers the client. Replies to our own requests are taken
+// silently, so negotiation never loops.
 func (t *telnetIO) option(verb, opt byte) {
+	if t.answered == nil {
+		t.answered = map[byte]bool{}
+	}
+	t.answered[opt] = true
 	switch verb {
 	case tnWILL:
-		switch opt {
-		case tnOptTType:
-			t.control(tnIAC, tnSB, tnOptTType, 1, tnIAC, tnSE) // SEND
-		case tnOptNAWS:
-		default:
+		if !t.flavor.ask[opt] {
 			t.control(tnIAC, tnDONT, opt)
+			return
+		}
+		switch opt {
+		case tnOptTType, tnOptTSpeed, tnOptXDispLoc, tnOptNewEnv:
+			t.control(tnIAC, tnSB, opt, 1, tnIAC, tnSE) // SEND
 		}
 	case tnWONT:
-		switch opt {
-		case tnOptTType:
+		if opt == tnOptTType {
 			t.ttypeDone = true
-		case tnOptNAWS:
-			t.gotNAWS = true // no size coming
 		}
 	case tnDO:
-		if opt != tnOptEcho && opt != tnOptSGA {
+		if !t.flavor.offer[opt] {
 			t.control(tnIAC, tnWONT, opt)
 		}
 	}
@@ -198,7 +246,6 @@ func (t *telnetIO) subnegotiation() {
 		if len(t.sb) >= 5 {
 			t.cols = int(t.sb[1])<<8 | int(t.sb[2])
 			t.rows = int(t.sb[3])<<8 | int(t.sb[4])
-			t.gotNAWS = true
 			if t.onResize != nil {
 				t.onResize(t.cols, t.rows)
 			}
@@ -211,14 +258,11 @@ func (t *telnetIO) subnegotiation() {
 	}
 }
 
-// startCharMode switches the client to character mode and waits briefly for
-// its window size and terminal type. Data typed meanwhile is kept.
-func (t *telnetIO) startCharMode(conn net.Conn, wait time.Duration) {
-	t.control(tnIAC, tnWILL, tnOptEcho, tnIAC, tnWILL, tnOptSGA, tnIAC, tnDO, tnOptNAWS, tnIAC, tnDO, tnOptTType)
-	t.charMode = true
+// collect reads (keeping data for later) until done() or the deadline.
+func (t *telnetIO) collect(conn net.Conn, wait time.Duration, done func() bool) {
 	deadline := time.Now().Add(wait)
 	buf := make([]byte, 512)
-	for !(t.gotNAWS && t.ttypeDone) && time.Now().Before(deadline) {
+	for !done() && time.Now().Before(deadline) {
 		_ = conn.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
 		n, err := t.readParsed(buf)
 		t.pending = append(t.pending, buf[:n]...)
@@ -229,10 +273,110 @@ func (t *telnetIO) startCharMode(conn net.Conn, wait time.Duration) {
 	_ = conn.SetReadDeadline(time.Time{})
 }
 
-// stopCharMode returns the client to line mode with local echo (used when
-// no sandbox could be opened and the emulated shell takes over).
-func (t *telnetIO) stopCharMode() {
-	t.control(tnIAC, tnWONT, tnOptEcho, tnIAC, tnWONT, tnOptSGA)
-	t.charMode = false
-	t.skipLF = false
+// negotiate runs the server's opening negotiation, waiting briefly for the
+// client's answers (terminal type, window size) as telnetd does. A client
+// that does not speak telnet (a raw socket) costs about a second.
+func (t *telnetIO) negotiate(conn net.Conn, flavor telnetFlavor) {
+	t.flavor = flavor
+	answeredAll := func(b []byte) func() bool {
+		return func() bool {
+			for i := 0; i+2 < len(b); i += 3 {
+				if b[i+1] == tnDO && !t.answered[b[i+2]] {
+					return false
+				}
+			}
+			if t.answered[tnOptTType] && t.flavor.ask[tnOptTType] && !t.ttypeDone {
+				return false
+			}
+			return true
+		}
+	}
+	t.control(flavor.first...)
+	t.collect(conn, time.Second, answeredAll(flavor.first))
+	if len(flavor.second) == 0 {
+		return
+	}
+	t.control(flavor.second...)
+	wait := 600 * time.Millisecond
+	if len(t.answered) == 0 {
+		wait = 200 * time.Millisecond // not a telnet client
+	}
+	t.collect(conn, wait, answeredAll(flavor.second))
+}
+
+// telnetTerm is the line discipline of the emulated session.
+type telnetTerm struct {
+	tio  *telnetIO
+	br   *bufio.Reader // data from tio; the sandbox reads from it too
+	conn net.Conn
+	win  *termInfo
+}
+
+func newTelnetTerm(tio *telnetIO, conn net.Conn) *telnetTerm {
+	return &telnetTerm{tio: tio, br: bufio.NewReaderSize(tio, 4096), conn: conn}
+}
+
+func (tt *telnetTerm) write(b []byte) { _, _ = tt.tio.Write(b) }
+
+var errTelnetInterrupt = errors.New("interrupted")
+
+// readLine reads one line as a terminal in canonical mode would: echo (if
+// on), backspace, ^U, ^C, ^D on an empty line, escape sequences ignored.
+func (tt *telnetTerm) readLine(echo bool, max int, timeout time.Duration) (string, error) {
+	_ = tt.conn.SetReadDeadline(time.Now().Add(timeout))
+	defer tt.conn.SetReadDeadline(time.Time{})
+	var line []byte
+	esc := 0
+	for {
+		b, err := tt.br.ReadByte()
+		if err != nil {
+			return string(line), err
+		}
+		if esc > 0 {
+			if esc == 1 && (b == '[' || b == 'O') {
+				esc = 2
+			} else if esc == 1 || (b >= 0x40 && b <= 0x7e) {
+				esc = 0
+			}
+			continue
+		}
+		switch {
+		case b == '\r' || b == '\n':
+			tt.write([]byte("\r\n"))
+			return string(line), nil
+		case b == 0x7f || b == 0x08:
+			if len(line) > 0 {
+				_, size := utf8.DecodeLastRune(line)
+				line = line[:len(line)-size]
+				if echo {
+					tt.write([]byte("\b \b"))
+				}
+			}
+		case b == 0x15: // ^U
+			if echo {
+				tt.write(bytes.Repeat([]byte("\b \b"), utf8.RuneCount(line)))
+			}
+			line = line[:0]
+		case b == 0x03: // ^C
+			if echo {
+				tt.write([]byte("^C\r\n"))
+			}
+			return "", errTelnetInterrupt
+		case b == 0x04: // ^D
+			if len(line) == 0 {
+				return "", io.EOF
+			}
+		case b == 0x1b:
+			esc = 1
+		case b < 0x20:
+			// other control keys: ignored, as tab without completion
+		default:
+			if len(line) < max {
+				line = append(line, b)
+				if echo {
+					tt.write([]byte{b})
+				}
+			}
+		}
+	}
 }

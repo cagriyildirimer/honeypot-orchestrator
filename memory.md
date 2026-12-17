@@ -1,5 +1,28 @@
 # Honeypot Orchestrator - Memory & Next Steps
 
+## 2026-12-17 — Telnet IAC + Mirai/BusyBox
+
+- Telnet katmanı (`tcp/telnet_proto.go`):
+  - IAC görüşmesi bağlantının başından yapılıyor. linuxTelnetd ve windowsTelnetd dizileri var. İki tur: ilk turun yanıtları 1 sn, ikinci turunkiler 0,6 sn bekleniyor; hiç yanıt yoksa 0,2 sn.
+  - Kendi isteklerimize gelen yanıtlara karşılık verilmiyor, böylece döngü oluşmuyor.
+  - `telnetTerm.readLine` satır disiplinini sağlıyor: yankı, BS, ^U, ^C, ^D ve ESC dizilerini yok sayma. Şifre yankılanmıyor.
+  - Kayıt artık localEcho=false; girdi IAC'siz kaydediliyor.
+- Yeni olay `telnet_negotiation` (terim, boyut, yanıtlanan seçenek sayısı); özeti tam istemci / bot / ham soket ayrımını yapıyor.
+- Kabuk (`tcp/shell_busybox.go`):
+  - `busybox` komutu: `applet not found`, `--list`, applet dağıtımı.
+  - `tftp` kaydediliyor, çekilmiyor; `enable` komutu eklendi.
+  - Sistem ikilileri gerçek boyutlu, x86-64 ELF başlıklı stub'lar (`isSystemStub`).
+  - `sh.abs` içinde `mergedUsr` eşlemesi (/bin → /usr/bin).
+  - ELF çalıştırılınca `captureDropped`: `captured_payload`, `source: shell_drop`, `elf_machine`. Yabancı mimari "Exec format error" veriyor.
+  - `unescapeC` tek geçişte çalışıyor (\\, \xHH, \0NNN, \NNN).
+- Gerçekçilik düzeltmeleri:
+  - Telnet kabuğunda SSH_CLIENT/SSH_CONNECTION değişkenleri yok.
+  - `ls` dosya operandını verildiği gibi yazıyor.
+  - `$TERM` ve `stty size` istemcinin terminalini gösteriyor (`termInfo`; SSH'de de).
+- Gerçek Docker'da doğrulandı:
+  - Mirai benzeri istemcide probe, kami testi, x86-64 mimari okuması, 864 baytlık echo yüklemesi ve çalıştırma geçti; dosya captured_malware klasörüne kaydedildi.
+  - Gerçek `telnet` istemcisiyle öykünülmüş kabuk ve sandbox'ta TERM, boyut ve yeniden boyutlandırma doğru geldi; SSH bozulmadı.
+
 ## 2026-12-17 — CI
 
 - `.github/workflows/ci.yml` içindeki job'lar: backend (gofmt, tidy, vet, race), govulncheck, frontend (ci, test, build, audit), config (compose config, bash -n, shellcheck -S error), images (3 imaj build).

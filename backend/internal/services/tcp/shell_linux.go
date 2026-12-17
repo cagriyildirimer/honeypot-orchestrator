@@ -48,10 +48,14 @@ type LinuxShell struct {
 	subErr []byte
 	// baitRead remembers which bait files this session already read.
 	baitRead map[string]bool
-	depth    int
-	budget   int
-	pid      int
-	started  time.Time
+	// captured: payloads already reported in this session (sha256).
+	captured map[string]bool
+	// Win is the terminal of an interactive session (nil: 80x24).
+	Win     *termInfo
+	depth   int
+	budget  int
+	pid     int
+	started time.Time
 }
 
 const (
@@ -365,12 +369,12 @@ func (sh *LinuxShell) glob(pattern string) []string {
 
 func (sh *LinuxShell) abs(p string) string {
 	if strings.HasPrefix(p, "/") {
-		return cleanAbs(p)
+		return mergedUsr(cleanAbs(p))
 	}
 	if p == "~" {
 		return sh.Home
 	}
-	return cleanAbs(sh.Cwd + "/" + p)
+	return mergedUsr(cleanAbs(sh.Cwd + "/" + p))
 }
 
 // shExpander implementation.
@@ -480,7 +484,7 @@ func (sh *LinuxShell) runFile(p, shown string, args []string) ([]byte, []byte, i
 		return nil, []byte(fmt.Sprintf("bash: %s: %s\n", shown, err)), 126
 	}
 	if bytes.HasPrefix(data, []byte("\x7fELF")) {
-		return nil, nil, 0
+		return sh.runELF(p, shown, data)
 	}
 	if !bytes.Equal(data, fakeDownloadedScript) { // our own stub is not attacker activity
 		sh.logNested(string(data), "script:"+p)
@@ -509,8 +513,10 @@ func init() {
 			}
 			return okOut("/dev/pts/0\n")
 		},
-		"stty": cmdStty,
-		"id":   cmdID,
+		"stty":    cmdStty,
+		"busybox": cmdBusybox,
+		"enable":  cmdEnable,
+		"id":      cmdID,
 		"groups": func(sh *LinuxShell, _ []string, _ []byte) shResult {
 			if sh.User == "root" {
 				return okOut("root\n")
@@ -737,15 +743,85 @@ func cmdEcho(_ *LinuxShell, a []string, _ []byte) shResult {
 	return okOut(s)
 }
 
+// unescapeC expands backslash escapes in one pass, as echo -e and printf
+// do: \\ \a \b \e \f \n \r \t \v, \xHH, \0NNN and \NNN (octal). Bots
+// rebuild binaries this way, so every byte must come out right.
 func unescapeC(s string) string {
-	r := strings.NewReplacer(`\n`, "\n", `\t`, "\t", `\r`, "\r", `\\`, `\`, `\e`, "\x1b", `\033`, "\x1b", `\a`, "\a")
-	out := r.Replace(s)
-	// \xHH escapes, common in obfuscated droppers.
-	re := regexp.MustCompile(`\\x([0-9a-fA-F]{2})`)
-	return re.ReplaceAllStringFunc(out, func(m string) string {
-		v, _ := strconv.ParseUint(m[2:], 16, 8)
-		return string([]byte{byte(v)})
-	})
+	if !strings.Contains(s, `\`) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c != '\\' || i+1 >= len(s) {
+			b.WriteByte(c)
+			continue
+		}
+		i++
+		switch e := s[i]; e {
+		case '\\':
+			b.WriteByte('\\')
+		case 'a':
+			b.WriteByte('\a')
+		case 'b':
+			b.WriteByte('\b')
+		case 'e', 'E':
+			b.WriteByte(0x1b)
+		case 'f':
+			b.WriteByte('\f')
+		case 'n':
+			b.WriteByte('\n')
+		case 'r':
+			b.WriteByte('\r')
+		case 't':
+			b.WriteByte('\t')
+		case 'v':
+			b.WriteByte('\v')
+		case 'x':
+			v, n := 0, 0
+			for n < 2 && i+1 < len(s) && isHex(s[i+1]) {
+				i++
+				v = v*16 + hexVal(s[i])
+				n++
+			}
+			if n == 0 {
+				b.WriteString(`\x`)
+			} else {
+				b.WriteByte(byte(v))
+			}
+		case '0', '1', '2', '3', '4', '5', '6', '7':
+			// echo: \0NNN; printf: \NNN
+			v, n, limit := int(e-'0'), 0, 2
+			if e == '0' {
+				limit = 3
+			}
+			for n < limit && i+1 < len(s) && s[i+1] >= '0' && s[i+1] <= '7' {
+				i++
+				v = v*8 + int(s[i]-'0')
+				n++
+			}
+			b.WriteByte(byte(v))
+		default:
+			b.WriteByte('\\')
+			b.WriteByte(e)
+		}
+	}
+	return b.String()
+}
+
+func isHex(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+func hexVal(c byte) int {
+	switch {
+	case c >= 'a':
+		return int(c-'a') + 10
+	case c >= 'A':
+		return int(c-'A') + 10
+	}
+	return int(c - '0')
 }
 
 func cmdPrintf(_ *LinuxShell, a []string, _ []byte) shResult {
@@ -1111,9 +1187,11 @@ func cmdLs(sh *LinuxShell, a []string, _ []byte) shResult {
 			files = append(files, op)
 		}
 	}
-	entry := func(dir, name string) string {
+	// shown is what ls prints: the operand as given for files, the bare
+	// name inside a directory.
+	entry := func(dir, name, shown string) string {
 		if !long {
-			return name
+			return shown
 		}
 		n, _ := sh.FS.Stat(path.Join(sh.abs(dir), name))
 		links := 1
@@ -1124,7 +1202,7 @@ func cmdLs(sh *LinuxShell, a []string, _ []byte) shResult {
 		if owner == "" {
 			owner = "root"
 		}
-		return fmt.Sprintf("%s %d %-4s %-4s %5d %s %s", modeString(n), links, owner, owner, n.size(), lsTime(n.mtime), name)
+		return fmt.Sprintf("%s %d %-4s %-4s %5d %s %s", modeString(n), links, owner, owner, n.size(), lsTime(n.mtime), shown)
 	}
 	var sb strings.Builder
 	join := func(items []string) {
@@ -1138,7 +1216,7 @@ func cmdLs(sh *LinuxShell, a []string, _ []byte) shResult {
 	}
 	var fl []string
 	for _, f := range files {
-		fl = append(fl, entry(path.Dir(f), path.Base(f)))
+		fl = append(fl, entry(path.Dir(f), path.Base(f), f))
 	}
 	join(fl)
 	for i, d := range dirs {
@@ -1163,7 +1241,7 @@ func cmdLs(sh *LinuxShell, a []string, _ []byte) shResult {
 					total += (n.size() + 4095) / 4096 * 4
 				}
 			}
-			items = append(items, entry(d, nm))
+			items = append(items, entry(d, nm, nm))
 		}
 		if long {
 			fmt.Fprintf(&sb, "total %d\n", total)
@@ -1814,6 +1892,7 @@ func cmdSh(sh *LinuxShell, a []string, stdin []byte) shResult {
 				return fail(fmt.Sprintf("%s: %s: No such file or directory\n", a[0], a[i]), 127)
 			}
 			if bytes.HasPrefix(data, []byte("\x7fELF")) {
+				sh.captureDropped(sh.abs(a[i]), data, "run with "+a[0])
 				return fail(fmt.Sprintf("%s: %s: cannot execute binary file\n", a[0], a[i]), 126)
 			}
 			sh.logNested(string(data), a[0]+" "+a[i])
@@ -2206,9 +2285,11 @@ func cmdStty(sh *LinuxShell, a []string, _ []byte) shResult {
 	}
 	switch a[1] {
 	case "size":
-		return okOut("24 80\n")
+		_, c, r := sh.Win.get()
+		return okOut(fmt.Sprintf("%d %d\n", r, c))
 	case "-a", "--all":
-		return okOut("speed 38400 baud; rows 24; columns 80; line = 0;\n" +
+		_, c, r := sh.Win.get()
+		return okOut(fmt.Sprintf("speed 38400 baud; rows %d; columns %d; line = 0;\n", r, c) +
 			"intr = ^C; quit = ^\\; erase = ^?; kill = ^U; eof = ^D; eol = <undef>; eol2 = <undef>; swtch = <undef>; start = ^Q; stop = ^S; susp = ^Z; rprnt = ^R; werase = ^W; lnext = ^V; discard = ^O; min = 1; time = 0;\n" +
 			"-parenb -parodd -cmspar cs8 -hupcl -cstopb cread -clocal -crtscts\n" +
 			"-ignbrk -brkint -ignpar -parmrk -inpck -istrip -inlcr -igncr icrnl ixon -ixoff -iuclc -ixany -imaxbel iutf8\n" +

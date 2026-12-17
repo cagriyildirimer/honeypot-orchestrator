@@ -224,6 +224,7 @@ func (s *SSHHoneypot) handleRawConn(ctx context.Context, conn net.Conn) error {
 			resizeCh := make(chan [2]int, 8)
 			defer close(resizeCh)
 			pty, term, cols, rows := false, "", 80, 24
+			win := newTermInfo("", 80, 24)
 			target := func(tty bool, command string) sandboxTarget {
 				t := sshSandboxTarget(s.baseService, s.profile.Load(), rch)
 				t.resize, t.user, t.srcIP, t.srcPort, t.sessionID = resizeCh, sshConn.User(), srcIP, srcPort, sessionID
@@ -238,11 +239,13 @@ func (s *SSHHoneypot) handleRawConn(ctx context.Context, conn net.Conn) error {
 					if pr, err := parsePtyRequest(req.Payload); err == nil {
 						pty, term, cols, rows = true, sanitizeSSHField(pr.Term), int(pr.Columns), int(pr.Rows)
 						rec.SetSize(cols, rows, term)
+						win.set(term, cols, rows)
 					}
 				case "window-change":
 					ok = true
 					if wc, err := parseWindowChange(req.Payload); err == nil {
 						rec.Resize(int(wc.Columns), int(wc.Rows))
+						win.set("", int(wc.Columns), int(wc.Rows))
 						select {
 						case resizeCh <- [2]int{int(wc.Columns), int(wc.Rows)}:
 						default:
@@ -265,7 +268,7 @@ func (s *SSHHoneypot) handleRawConn(ctx context.Context, conn net.Conn) error {
 							s.baseService.SaveRecording(sess, rec, idx, "ssh sandbox shell")
 							return
 						}
-						s.handleSession(rch, sshConn.User(), srcIP, srcPort)
+						s.handleSession(rch, sshConn.User(), srcIP, srcPort, win)
 						s.baseService.SaveRecording(sess, rec, idx, "ssh shell")
 					}()
 				} else {
@@ -287,12 +290,12 @@ func (s *SSHHoneypot) handleRawConn(ctx context.Context, conn net.Conn) error {
 	return nil
 }
 
-func (s *SSHHoneypot) handleSession(channel ssh.Channel, username string, srcIP string, srcPort int) {
+func (s *SSHHoneypot) handleSession(channel ssh.Channel, username string, srcIP string, srcPort int, win *termInfo) {
 	defer channel.Close()
 
 	isWindows := strings.Contains(s.profile.Load().Name, "windows")
 	if !isWindows {
-		s.runLinuxShell(channel, username, srcIP, srcPort)
+		s.runLinuxShell(channel, username, srcIP, srcPort, win)
 		return
 	}
 
@@ -367,9 +370,9 @@ func (s *SSHHoneypot) handleSession(channel ssh.Channel, username string, srcIP 
 }
 
 // runLinuxShell is the interactive Ubuntu bash behind an SSH PTY session.
-func (s *SSHHoneypot) runLinuxShell(channel ssh.Channel, username, srcIP string, srcPort int) {
+func (s *SSHHoneypot) runLinuxShell(channel ssh.Channel, username, srcIP string, srcPort int, win *termInfo) {
 	prof := s.profile.Load()
-	sh := newSessionShell(prof, username, srcIP, srcPort, s.baseService.LogEvent, "ssh_command")
+	sh := newSessionShell(prof, username, srcIP, srcPort, s.baseService.LogEvent, "ssh_command", win)
 	sh.Interactive = true
 	_, _ = channel.Write(crlf([]byte(linuxMOTD(sh.P))))
 
@@ -552,7 +555,7 @@ func (s *SSHHoneypot) handleExec(channel ssh.Channel, cmd, username, srcIP strin
 	if !isWindows {
 		// Without a PTY, sshd runs the command through bash -c and the
 		// client sees bare LF output and the real exit status.
-		sh := newSessionShell(s.profile.Load(), username, srcIP, srcPort, s.baseService.LogEvent, "ssh_command")
+		sh := newSessionShell(s.profile.Load(), username, srcIP, srcPort, s.baseService.LogEvent, "ssh_command", nil)
 		stdout, stderr := sh.RunSplit(cmd)
 		_, _ = channel.Write(stdout)
 		_, _ = channel.Stderr().Write(stderr)
