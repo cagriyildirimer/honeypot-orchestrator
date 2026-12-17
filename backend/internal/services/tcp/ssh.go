@@ -225,8 +225,10 @@ func (s *SSHHoneypot) handleRawConn(ctx context.Context, conn net.Conn) error {
 			defer close(resizeCh)
 			pty, term, cols, rows := false, "", 80, 24
 			target := func(tty bool, command string) sandboxTarget {
-				return sandboxTarget{ch: rch, resize: resizeCh, user: sshConn.User(), srcIP: srcIP, srcPort: srcPort,
-					sessionID: sessionID, term: term, cols: cols, rows: rows, tty: tty, command: command}
+				t := sshSandboxTarget(s.baseService, s.profile.Load(), rch)
+				t.resize, t.user, t.srcIP, t.srcPort, t.sessionID = resizeCh, sshConn.User(), srcIP, srcPort, sessionID
+				t.term, t.cols, t.rows, t.tty, t.command = term, cols, rows, tty, command
+				return t
 			}
 			for req := range reqs {
 				ok := false
@@ -259,7 +261,7 @@ func (s *SSHHoneypot) handleRawConn(ctx context.Context, conn net.Conn) error {
 				if req.Type == "shell" {
 					t := target(true, "")
 					go func() {
-						if useSandbox && s.runSandbox(t) {
+						if useSandbox && runSandbox(t) {
 							s.baseService.SaveRecording(sess, rec, idx, "ssh sandbox shell")
 							return
 						}
@@ -270,7 +272,7 @@ func (s *SSHHoneypot) handleRawConn(ctx context.Context, conn net.Conn) error {
 					cmd := parseExecCommand(req.Payload)
 					t := target(pty, cmd)
 					go func() {
-						if useSandbox && s.runSandbox(t) {
+						if useSandbox && runSandbox(t) {
 							s.baseService.SaveRecording(sess, rec, idx, "ssh sandbox exec")
 							return
 						}

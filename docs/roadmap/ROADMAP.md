@@ -53,7 +53,8 @@ Faz 3'teki bot odaklı işler (Mirai akışı vb.) yalnızca sınıflandırma i�
 - SSH `exec`/sftp/scp, komut zincirleri (`;`, `&&`, `|`), MockShell v2, Telnet IAC + Mirai BusyBox akışı (D-11, D-12, D-18).
 - Ortak NTLM motoru: NetNTLMv2 hash yakalama (SMB/RDP/WinRM/LDAP/MSSQL) (D-32).
 - FTP PASV'nin bridge modunda çalışması (D-26).
-- SIEM hatası: `siem/forwarder.go:148` alerts filtresinde `captured_payload` ve `telnet_command` yok; `exploit_attempt` olay tipini hiçbir servis üretmiyor (Z-05, Kerem, S, Dalga 2'nin başında yapılacak).
+- ~~SIEM hatası: alerts filtresinde `captured_payload` ve `telnet_command` yok (Z-05).~~ Tamam: liste `siem.IsAlert` içinde, sandbox, breadcrumb ve `egress_blocked` olayları da dahil. `exploit_attempt` olay tipini hâlâ hiçbir servis üretmiyor.
+- Telnet IAC: sandbox'a alınan telnet oturumu karakter moduna geçiyor (ECHO, SGA, NAWS, TTYPE). Giriş öncesi IAC ve Mirai BusyBox akışı hâlâ açık.
 - Mock shell `help` çıktısı honeypot olduğunu ele veriyor; kalıcı SSH host key; "2. denemede her parola kabul" kuralının kaldırılması (Z-01/Z-09, Deniz).
 - HTTP için CVE etiketleyen kural motoru (Z-07, Kerem; kuralları Zeynep yazacak). ECS/Splunk HEC/CEF çıkışları (Z-11).
 - FortiGate parmak izi tutarlılığı ve TLS; GlobalProtect VPN profili (Z-08, Z-10).

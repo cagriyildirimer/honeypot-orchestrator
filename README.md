@@ -23,7 +23,8 @@ Proje Docker ile çalışır ve görev odaklı servislere ayrılmıştır:
 - **`honeypot-sandbox`** (yüksek etkileşim): Yemden aldığı şifreyle giren saldırgan (varsayılan `HONEYPOT_SANDBOX_POLICY=breadcrumb`), emüle shell yerine **gerçek bir Ubuntu bash'ine** alınır. Konteyner aynı persona'yı taşır: hostname, kullanıcılar, kernel sürümü ve yem dosyaları aynıdır.
   - Ağı yok, hiçbir Linux yetkisi yok, `no-new-privileges`; CPU, bellek, işlem (fork bomb), disk ve süre sınırlıdır.
   - Aynı IP'nin pencereleri aynı kutuyu paylaşır; kutu son oturumdan 2 dakika sonra silinir.
-  - Her tuş TTY kaydına girer, komutlar `ssh_command` (`mode: sandbox`) olarak loglanır.
+  - SSH ve Telnet için çalışır. Telnet'te sunucu, telnetd gibi karakter moduna geçer; pencere boyutu ve terminal tipi istemciden alınır.
+  - Her tuş TTY kaydına girer, komutlar `ssh_command` / `telnet_command` (`mode: sandbox`) olarak loglanır. Bağlantı koparsa oturum kapatılır ve rapor yine alınır.
   - Oturum sonunda değişen dosyalar listelenir (`sandbox_fs_changes`); bırakılan dosyalar analiz edilip `captured_payload` olarak saklanır. `wget`/`curl` ile denenen indirmeler honeypot tarafından güvenli şekilde ayrıca çekilir.
   - Broker Docker soketini tutan tek servistir. Saldırgana açık değildir (yalnızca decoy'ların ulaşabildiği iç ağda, jetonla), root değildir (yalnızca docker grubuyla) ve veritabanına dokunmaz. Broker çökerse veya kapasite dolarsa saldırgan fark etmeden emüle shell'e düşer.
   - Bilinen sınırlar: konteyner host çekirdeğini paylaşır, `/proc/version` gerçek çekirdeği gösterir; setuid araçlar (`crontab`, `sudo`) çalışmaz. En güçlü yalıtım için gVisor kurup `HONEYPOT_SANDBOX_RUNTIME=runsc` verin. Kapatmak için `HONEYPOT_SANDBOX_POLICY=off`.

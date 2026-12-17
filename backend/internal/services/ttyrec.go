@@ -133,6 +133,17 @@ func (r *TTYRecorder) Resize(width, height int) {
 	r.mu.Unlock()
 }
 
+// SetLocalEcho changes whether the client echoes typed text itself (a
+// telnet session that switched to character mode no longer does).
+func (r *TTYRecorder) SetLocalEcho(v bool) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.localEcho = v
+	r.mu.Unlock()
+}
+
 // SetSize changes the initial size before anything was recorded (an SSH
 // pty-req can arrive after the recorder was created).
 func (r *TTYRecorder) SetSize(width, height int, term string) {

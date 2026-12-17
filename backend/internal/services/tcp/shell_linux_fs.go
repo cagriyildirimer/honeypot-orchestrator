@@ -84,8 +84,8 @@ var linuxBinaries = []string{
 	"curl", "cut", "date", "df", "dmesg", "du", "echo", "env", "free", "grep", "gzip", "head",
 	"hostname", "id", "ip", "kill", "last", "less", "ln", "ls", "lsb_release", "lscpu", "mkdir",
 	"mv", "nano", "nc", "netstat", "nohup", "nproc", "passwd", "perl", "ping", "pkill", "ps",
-	"python3", "rm", "scp", "sed", "sh", "sleep", "sort", "ss", "ssh", "sudo", "systemctl",
-	"tail", "tar", "top", "touch", "uname", "uniq", "uptime", "vi", "vim", "w", "wc", "wget",
+	"python3", "rm", "scp", "sed", "sh", "sleep", "sort", "ss", "ssh", "stty", "sudo", "systemctl",
+	"tail", "tar", "top", "touch", "tty", "uname", "uniq", "uptime", "vi", "vim", "w", "wc", "wget",
 	"which", "who", "whoami", "xargs",
 }
 

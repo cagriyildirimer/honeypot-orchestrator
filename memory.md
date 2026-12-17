@@ -1,5 +1,20 @@
 # Honeypot Orchestrator - Memory & Next Steps
 
+## 2026-12-17 — Telnet → sandbox
+
+- `runSandbox(sandboxTarget)` artık taşıma katmanından bağımsız: in/out/errOut, finish, cmdEvent alanlarını alıyor. SSH `sshSandboxTarget` ile, Telnet `TelnetHoneypot.runSandbox` ile bağlanıyor.
+- `tcp/telnet_proto.go`: IAC ayrıştırıcı.
+  - Karakter moduna geçiş: WILL ECHO, WILL SGA, DO NAWS, DO TTYPE; yanıtlar için 1,5 sn bekleniyor.
+  - CR LF ve CR NUL tek CR'ye çevriliyor; IAC IP, ^C oluyor; çıkışta 0xFF kaçırılıyor.
+  - Sandbox açılamazsa istemci WONT ECHO/SGA ile satır moduna döndürülüyor ve öykünülmüş kabuk çalışıyor.
+- TTY kaydı: karakter modunda girdiyi telnetIO kaydediyor (`recordedConn.skipInput`), IAC baytları kayda girmiyor; `SetLocalEcho(false)`.
+- Terminal kopunca `Session.Hangup()` (CloseWrite) çağrılıyor: broker oturumu kapatıyor, rapor yine geliyor. SSH TTY oturumları da bunu kullanıyor.
+- Öykünülmüş kabuğa `stty` ve `tty` eklendi; `stty size` için "command not found" ele veriyordu.
+- Gerçek Docker'da doğrulandı:
+  - Telnet ile breadcrumb girişi sandbox'a düştü; `TERM=xterm-256color`, boyut 43x132 geçti.
+  - telnet_command, fs değişiklikleri ve payload olayları loglandı; kopan bağlantı kapandı (exit 255).
+  - Broker kapalıyken öykünülmüş kabuğa geri dönüş çalıştı; SSH sandbox bozulmadı.
+
 ## 2026-12-17 — SIEM "alerts" kapsamı
 
 - Liste `siem.IsAlert` içinde. Eklenenler: telnet/ftp komutları, winrm, mssql girişleri, ftp bounce, captured_payload, breadcrumb_*, sandbox_* ve egress_blocked.

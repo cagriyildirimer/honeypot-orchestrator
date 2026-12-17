@@ -13,6 +13,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"honeypot-orchestrator/backend/internal/profiles"
 	"honeypot-orchestrator/backend/internal/sandbox"
 	"honeypot-orchestrator/backend/internal/services"
 )
@@ -33,9 +34,21 @@ func sandboxConfig() sandbox.ClientConfig {
 	return sandboxCfg
 }
 
-// sandboxTarget is everything the bridge needs about one SSH channel.
+// sandboxTarget is everything the bridge needs about one terminal: an SSH
+// channel or a telnet connection.
 type sandboxTarget struct {
-	ch        *recordedChannel
+	in     io.Reader // attacker input (already recorded)
+	out    io.Writer // shell stdout (recorded)
+	errOut io.Writer // shell stderr; out when the transport has none
+	// finish ends the attacker's side once the shell exited (called once).
+	finish func(code int)
+	// recordInput records the command of an exec request, which never
+	// passes through in.
+	recordInput func([]byte)
+	cmdEvent    string // ssh_command or telnet_command
+	service     *services.BaseTCPService
+	profile     *profiles.HoneypotProfile
+
 	resize    <-chan [2]int
 	user      string
 	srcIP     string
@@ -66,12 +79,28 @@ func sandboxFiles(p linuxPersona, srcIP string) []sandbox.File {
 	return out
 }
 
-// runSandbox bridges the channel into a sandbox. It returns false, having
-// written nothing to the channel, when no sandbox could be opened; the
+// sshSandboxTarget wraps an SSH channel.
+func sshSandboxTarget(svc *services.BaseTCPService, prof *profiles.HoneypotProfile, ch *recordedChannel) sandboxTarget {
+	return sandboxTarget{
+		in: ch, out: ch, errOut: ch.Stderr(),
+		finish: func(code int) {
+			_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{uint32(code)}))
+			ch.Close()
+		},
+		recordInput: ch.rec.Input,
+		cmdEvent:    "ssh_command",
+		service:     svc,
+		profile:     prof,
+	}
+}
+
+// runSandbox bridges the terminal into a sandbox. It returns false, having
+// written nothing to the attacker, when no sandbox could be opened; the
 // caller then runs the emulated shell.
-func (s *SSHHoneypot) runSandbox(t sandboxTarget) bool {
+func runSandbox(t sandboxTarget) bool {
 	cfg := sandboxConfig()
-	prof := s.profile.Load()
+	prof := t.profile
+	logEvent := t.service.LogEvent
 	p := linuxPersonaFor(prof)
 	base := map[string]interface{}{"src_ip": t.srcIP, "src_port": t.srcPort, "profile": prof.Name, "username": t.user}
 	// Set explicitly: the report arrives after the attacker disconnected,
@@ -98,7 +127,7 @@ func (s *SSHHoneypot) runSandbox(t sandboxTarget) bool {
 	})
 	cancel()
 	if err != nil {
-		s.baseService.LogEvent("sandbox_unavailable", with(map[string]interface{}{
+		logEvent("sandbox_unavailable", with(map[string]interface{}{
 			"reason":  err.Error(),
 			"summary": fmt.Sprintf("Sandbox not available for %s, emulated shell used: %v", t.srcIP, err),
 		}))
@@ -110,7 +139,7 @@ func (s *SSHHoneypot) runSandbox(t sandboxTarget) bool {
 	if !t.tty {
 		mode = "exec"
 	}
-	s.baseService.LogEvent("sandbox_started", with(map[string]interface{}{
+	logEvent("sandbox_started", with(map[string]interface{}{
 		"container": sess.Container,
 		"mode":      mode,
 		"summary":   fmt.Sprintf("Attacker %s moved to a disposable sandbox (%s, user %s)", t.srcIP, mode, t.user),
@@ -128,22 +157,22 @@ func (s *SSHHoneypot) runSandbox(t sandboxTarget) bool {
 		return f
 	}
 	onCommand := func(cmd string, approx bool) {
-		s.baseService.LogEvent("ssh_command", cmdFields(cmd, approx))
+		logEvent(t.cmdEvent, cmdFields(cmd, approx))
 		// The sandbox has no network: fetch what the attacker tried to
 		// download ourselves (with the usual SSRF guards) for analysis.
 		lc := strings.ToLower(cmd)
 		if strings.Contains(lc, "wget") || strings.Contains(lc, "curl") || strings.Contains(lc, "tftp") {
 			if u := extractDownloadURL(cmd); u != "" {
 				name := path.Base(strings.SplitN(u, "?", 2)[0])
-				go captureDownload(u, name, t.srcIP, with(map[string]interface{}{"source": "sandbox"}), s.baseService.LogEvent)
+				go captureDownload(u, name, t.srcIP, with(map[string]interface{}{"source": "sandbox"}), logEvent)
 			}
 		}
 	}
 
 	if t.tty {
-		_, _ = t.ch.Write(crlf([]byte(linuxMOTD(p))))
+		_, _ = t.out.Write(crlf([]byte(linuxMOTD(p))))
 	} else {
-		t.ch.rec.Input([]byte(t.command + "\n"))
+		t.recordInput([]byte(t.command + "\n"))
 		onCommand(t.command, false)
 	}
 
@@ -152,7 +181,7 @@ func (s *SSHHoneypot) runSandbox(t sandboxTarget) bool {
 		lc := &lineCapture{emit: onCommand}
 		buf := make([]byte, 32*1024)
 		for {
-			n, err := t.ch.Read(buf)
+			n, err := t.in.Read(buf)
 			if n > 0 {
 				if t.tty {
 					lc.feed(buf[:n])
@@ -162,7 +191,10 @@ func (s *SSHHoneypot) runSandbox(t sandboxTarget) bool {
 				}
 			}
 			if err != nil {
-				if err == io.EOF {
+				if t.tty {
+					// The terminal is gone: hang up, as sshd/telnetd would.
+					sess.Hangup()
+				} else if err == io.EOF {
 					sess.CloseInput()
 				}
 				return
@@ -177,19 +209,16 @@ func (s *SSHHoneypot) runSandbox(t sandboxTarget) bool {
 
 	var once sync.Once
 	finish := func(ex sandbox.Exit) {
-		once.Do(func() {
-			_, _ = t.ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{uint32(ex.Code)}))
-			t.ch.Close()
-		})
+		once.Do(func() { t.finish(ex.Code) })
 	}
-	res, _ := sess.Pump(t.ch, t.ch.Stderr(), finish)
+	res, _ := sess.Pump(t.out, t.errOut, finish)
 	finish(res.Exit)
 
 	changes := 0
 	if res.Report != nil {
 		changes = len(res.Report.Changes)
 	}
-	s.baseService.LogEvent("sandbox_ended", with(map[string]interface{}{
+	logEvent("sandbox_ended", with(map[string]interface{}{
 		"container":   sess.Container,
 		"exit_code":   res.Exit.Code,
 		"end_reason":  res.Exit.Reason,
@@ -202,7 +231,7 @@ func (s *SSHHoneypot) runSandbox(t sandboxTarget) bool {
 		for _, c := range res.Report.Changes {
 			list = append(list, c.Kind+" "+c.Path)
 		}
-		s.baseService.LogEvent("sandbox_fs_changes", with(map[string]interface{}{
+		logEvent("sandbox_fs_changes", with(map[string]interface{}{
 			"container": sess.Container,
 			"changes":   list,
 			"truncated": res.Report.Truncated,
@@ -211,17 +240,17 @@ func (s *SSHHoneypot) runSandbox(t sandboxTarget) bool {
 		}))
 	}
 	for _, f := range res.Files {
-		s.logSandboxFile(t.srcIP, f, with)
+		logSandboxFile(logEvent, t.srcIP, f, with)
 	}
 	return true
 }
 
 // logSandboxFile stores and analyses a file the attacker left behind.
-func (s *SSHHoneypot) logSandboxFile(srcIP string, f sandbox.CapturedFile, with func(map[string]interface{}) map[string]interface{}) {
+func logSandboxFile(logEvent func(string, map[string]interface{}), srcIP string, f sandbox.CapturedFile, with func(map[string]interface{}) map[string]interface{}) {
 	name := path.Base(f.Path)
 	sum := sha256.Sum256(f.Data)
 	malwareType, details := services.AnalyzePayload(name, f.Data)
-	s.baseService.LogEvent("captured_payload", with(map[string]interface{}{
+	logEvent("captured_payload", with(map[string]interface{}{
 		"source":       "sandbox",
 		"sandbox_path": f.Path,
 		"filename":     name,

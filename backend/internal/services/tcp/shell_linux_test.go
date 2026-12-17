@@ -234,3 +234,14 @@ func TestShellBaitAccountIdentity(t *testing.T) {
 		t.Fatalf("deploy identity: %q", out)
 	}
 }
+
+func TestSttyAndTty(t *testing.T) {
+	sh, _ := newTestShell(t, "deploy")
+	if got := run(sh, "stty size"); !strings.Contains(got, "Inappropriate ioctl") {
+		t.Fatalf("non-interactive stty: %q", got)
+	}
+	sh.Interactive = true
+	if got := run(sh, "stty size; tty; which stty"); got != "24 80\n/dev/pts/0\n/usr/bin/stty\n" {
+		t.Fatalf("got %q", got)
+	}
+}

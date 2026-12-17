@@ -130,6 +130,18 @@ func (s *Session) Resize(cols, rows int) { _ = s.send(FrameResize, EncodeResize(
 func (s *Session) CloseInput()           { _ = s.send(FrameEOF, nil) }
 func (s *Session) Close() error          { return s.conn.Close() }
 
+// Hangup tells the broker the attacker is gone (the terminal hung up) while
+// keeping the connection open for the exit status and the report.
+func (s *Session) Hangup() {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	if cw, ok := s.conn.(interface{ CloseWrite() error }); ok {
+		_ = cw.CloseWrite()
+		return
+	}
+	_ = s.conn.Close()
+}
+
 // Result is everything the broker reports after the shell ended.
 type Result struct {
 	Exit   Exit

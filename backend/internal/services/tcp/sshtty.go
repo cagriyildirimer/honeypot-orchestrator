@@ -3,6 +3,7 @@ package tcp
 import (
 	"net"
 	"strings"
+	"sync/atomic"
 
 	"golang.org/x/crypto/ssh"
 
@@ -78,11 +79,14 @@ func parseExecCommand(payload []byte) string {
 type recordedConn struct {
 	net.Conn
 	rec *services.TTYRecorder
+	// skipInput: a protocol layer above records the input itself (telnet
+	// in character mode records data without its commands).
+	skipInput atomic.Bool
 }
 
 func (c *recordedConn) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
-	if n > 0 {
+	if n > 0 && !c.skipInput.Load() {
 		c.rec.Input(p[:n])
 	}
 	return n, err

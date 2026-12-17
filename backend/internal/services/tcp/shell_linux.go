@@ -503,7 +503,14 @@ func init() {
 		"cd":     cmdCd,
 		"pwd":    func(sh *LinuxShell, _ []string, _ []byte) shResult { return okOut(sh.Cwd + "\n") },
 		"whoami": func(sh *LinuxShell, _ []string, _ []byte) shResult { return okOut(sh.User + "\n") },
-		"id":     cmdID,
+		"tty": func(sh *LinuxShell, _ []string, _ []byte) shResult {
+			if !sh.Interactive {
+				return shResult{out: []byte("not a tty\n"), status: 1}
+			}
+			return okOut("/dev/pts/0\n")
+		},
+		"stty": cmdStty,
+		"id":   cmdID,
 		"groups": func(sh *LinuxShell, _ []string, _ []byte) shResult {
 			if sh.User == "root" {
 				return okOut("root\n")
@@ -2188,4 +2195,25 @@ func cmdPing(_ *LinuxShell, a []string, _ []byte) shResult {
 		return fail("ping: usage error: Destination address required\n", 1)
 	}
 	return fail(fmt.Sprintf("PING %s 56(84) bytes of data.\n\n--- %s ping statistics ---\n4 packets transmitted, 0 received, 100%% packet loss, time 3062ms\n\n", host, host), 1)
+}
+
+func cmdStty(sh *LinuxShell, a []string, _ []byte) shResult {
+	if !sh.Interactive {
+		return fail("stty: 'standard input': Inappropriate ioctl for device\n", 1)
+	}
+	if len(a) < 2 {
+		return okOut("speed 38400 baud; line = 0;\n-brkint -imaxbel iutf8\n")
+	}
+	switch a[1] {
+	case "size":
+		return okOut("24 80\n")
+	case "-a", "--all":
+		return okOut("speed 38400 baud; rows 24; columns 80; line = 0;\n" +
+			"intr = ^C; quit = ^\\; erase = ^?; kill = ^U; eof = ^D; eol = <undef>; eol2 = <undef>; swtch = <undef>; start = ^Q; stop = ^S; susp = ^Z; rprnt = ^R; werase = ^W; lnext = ^V; discard = ^O; min = 1; time = 0;\n" +
+			"-parenb -parodd -cmspar cs8 -hupcl -cstopb cread -clocal -crtscts\n" +
+			"-ignbrk -brkint -ignpar -parmrk -inpck -istrip -inlcr -igncr icrnl ixon -ixoff -iuclc -ixany -imaxbel iutf8\n" +
+			"opost -olcuc -ocrnl onlcr -onocr -onlret -ofill -ofdel nl0 cr0 tab0 bs0 vt0 ff0\n" +
+			"isig icanon iexten echo echoe echok -echonl -noflsh -xcase -tostop -echoprt echoctl echoke -flusho -extproc\n")
+	}
+	return shResult{}
 }

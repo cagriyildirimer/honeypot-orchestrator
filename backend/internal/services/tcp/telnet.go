@@ -91,7 +91,10 @@ func (t *TelnetHoneypot) handleClient(ctx context.Context, conn net.Conn) error 
 	// Line-mode telnet clients echo locally, so typed input is part of what
 	// the attacker saw; the recording says so in its header.
 	rec := services.NewTTYRecorder(80, 24, "", true)
-	defer t.baseService.SaveRecording(t.baseService.SessionForConn(conn), rec, 0, "telnet")
+	sess := t.baseService.SessionForConn(conn)
+	title := "telnet"
+	defer func() { t.baseService.SaveRecording(sess, rec, 0, title) }()
+	rawConn := conn
 	conn = &recordedConn{Conn: conn, rec: rec}
 
 	remoteAddr := conn.RemoteAddr()
@@ -145,7 +148,7 @@ func (t *TelnetHoneypot) handleClient(ctx context.Context, conn net.Conn) error 
 		}
 		password := strings.TrimSpace(passwordLine)
 
-		if checkLogin(t.baseService, "Telnet", t.profile.Load().Name, srcIP, srcPort, username, password).Accepted {
+		if d := checkLogin(t.baseService, "Telnet", t.profile.Load().Name, srcIP, srcPort, username, password); d.Accepted {
 			t.baseService.LogEvent("login_success", map[string]interface{}{
 				"src_ip":   srcIP,
 				"src_port": srcPort,
@@ -154,6 +157,18 @@ func (t *TelnetHoneypot) handleClient(ctx context.Context, conn net.Conn) error 
 				"password": password,
 				"summary":  fmt.Sprintf("Telnet Authentication succeeded for user '%s'", username),
 			})
+			prof := t.profile.Load()
+			if !strings.Contains(prof.Name, "windows") && sandboxConfig().Wants(d.Breadcrumb != nil) {
+				sessionID := ""
+				if sess != nil {
+					sessionID = sess.ID
+				}
+				var ok bool
+				if reader, ok = t.runSandbox(conn, rawConn, rec, reader, prof, username, srcIP, srcPort, sessionID); ok {
+					title = "telnet sandbox shell"
+					return nil
+				}
+			}
 			t.runTelnetShell(conn, reader, username, srcIP, srcPort)
 			return nil
 		}
@@ -161,6 +176,74 @@ func (t *TelnetHoneypot) handleClient(ctx context.Context, conn net.Conn) error 
 	conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 	_, _ = conn.Write([]byte(telnetProf.LoginFailedResponse))
 	return nil
+}
+
+// runSandbox gives a selected telnet login a real bash in a sandbox. When
+// none can be opened it returns false and a reader for the emulated shell
+// (the client is back in line mode).
+func (t *TelnetHoneypot) runSandbox(conn, rawConn net.Conn, rec *services.TTYRecorder, reader *bufio.Reader,
+	prof *profiles.HoneypotProfile, username, srcIP string, srcPort int, sessionID string) (*bufio.Reader, bool) {
+	tio := newTelnetIO(reader, rawConn, conn)
+	// The input goroutine may still deliver a NAWS after the session
+	// ended: never send on the closed channel.
+	resizeCh := make(chan [2]int, 8)
+	var resizeMu sync.Mutex
+	resizeClosed := false
+	defer func() {
+		resizeMu.Lock()
+		resizeClosed = true
+		close(resizeCh)
+		resizeMu.Unlock()
+	}()
+	// Record what the attacker typed, not the telnet commands around it.
+	rc, _ := conn.(*recordedConn)
+	if rc != nil {
+		rc.skipInput.Store(true)
+		tio.record = rec.Input
+	}
+	tio.startCharMode(rawConn, 1500*time.Millisecond)
+	cols, rows, term := tio.cols, tio.rows, tio.term
+	if cols <= 0 || rows <= 0 {
+		cols, rows = 80, 24
+	}
+	if term == "" || term == "unknown" {
+		term = "xterm"
+	}
+	rec.SetLocalEcho(false)
+	rec.SetSize(cols, rows, term)
+	tio.onResize = func(c, r int) {
+		rec.Resize(c, r)
+		resizeMu.Lock()
+		defer resizeMu.Unlock()
+		if resizeClosed {
+			return
+		}
+		select {
+		case resizeCh <- [2]int{c, r}:
+		default:
+		}
+	}
+	tgt := sandboxTarget{
+		in: tio, out: tio, errOut: tio,
+		finish:      func(int) { _ = rawConn.Close() },
+		recordInput: rec.Input,
+		cmdEvent:    "telnet_command",
+		service:     t.baseService,
+		profile:     prof,
+		resize:      resizeCh,
+		user:        username, srcIP: srcIP, srcPort: srcPort, sessionID: sessionID,
+		term: term, cols: cols, rows: rows, tty: true,
+	}
+	if runSandbox(tgt) {
+		return reader, true
+	}
+	tio.stopCharMode()
+	rec.SetLocalEcho(true)
+	if rc != nil {
+		tio.record = nil
+		rc.skipInput.Store(false)
+	}
+	return bufio.NewReader(tio), false
 }
 
 func (t *TelnetHoneypot) runTelnetShell(conn net.Conn, reader *bufio.Reader, username string, srcIP string, srcPort int) {
