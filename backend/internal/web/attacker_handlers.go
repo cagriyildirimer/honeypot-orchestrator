@@ -46,6 +46,10 @@ const (
 // Event types that count as an attacker typing or sending a command.
 var commandEventTypes = []string{"ssh_command", "telnet_command", "command_execution", "sql_query"}
 
+// panelServicesSQL lists the services that log the panel's own activity
+// (admin logins, daemon lifecycle). They are not attacker traffic.
+const panelServicesSQL = "web,orchestrator,system"
+
 // Event types that carry a username/password pair.
 var credentialEventTypes = []string{"login_attempt", "login_success", "credential_attempt"}
 
@@ -62,7 +66,8 @@ SELECT src_ip,
 	COUNT(*) FILTER (WHERE event_type = ANY($2)),
 	COUNT(*) FILTER (WHERE event_type = 'captured_payload')
 FROM events
-WHERE timestamp >= $1 AND src_ip IS NOT NULL AND src_ip <> ''`
+WHERE timestamp >= $1 AND src_ip IS NOT NULL AND src_ip <> ''
+	AND service <> ALL('{` + panelServicesSQL + `}')`
 
 type attackerSummary struct {
 	IP            string   `json:"ip"`
@@ -312,9 +317,13 @@ func (s *Server) attackerSessions(ctx context.Context, ip string, since time.Tim
 func (s *Server) attackerCredentials(ctx context.Context, ip string, since time.Time) ([]attackerCredential, error) {
 	rows, err := s.db.Pool.Query(ctx, `
 		SELECT service, COALESCE(details->>'username', ''), COALESCE(details->>'password', ''),
-			BOOL_OR(event_type = 'login_success'), COUNT(*), MIN(timestamp), MAX(timestamp)
+			BOOL_OR(event_type = 'login_success'),
+			-- login_success repeats the accepted attempt; count attempts only.
+			GREATEST(COUNT(*) FILTER (WHERE event_type <> 'login_success'), 1),
+			MIN(timestamp), MAX(timestamp)
 		FROM events
 		WHERE src_ip = $1 AND timestamp >= $2 AND event_type = ANY($3)
+			AND service <> ALL('{`+panelServicesSQL+`}')
 			AND (details ? 'username' OR details ? 'password')
 		GROUP BY 1, 2, 3
 		ORDER BY MIN(timestamp)
@@ -399,7 +408,7 @@ func (s *Server) HandleAttackerTimeline(w http.ResponseWriter, r *http.Request) 
 	page := safeInt(q.Get("page"), 1, 1, 1000000)
 
 	events, err := s.queryTimeline(r.Context(),
-		timelineEventSQL+" WHERE src_ip = $1 AND timestamp >= $2 ORDER BY timestamp, id LIMIT $3 OFFSET $4",
+		timelineEventSQL+" WHERE src_ip = $1 AND timestamp >= $2 AND service <> ALL('{"+panelServicesSQL+"}') ORDER BY timestamp, id LIMIT $3 OFFSET $4",
 		ip, since, limit+1, (page-1)*limit)
 	if err != nil {
 		JSONResponse(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})

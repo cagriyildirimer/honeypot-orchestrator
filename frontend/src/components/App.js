@@ -5,6 +5,7 @@ import { PageSkeleton, AppLayout } from './Core.js';
 import { ErrorBoundary } from './ErrorBoundary.js';
 import { DashboardPage } from './Dashboard.js';
 import { AnalyzePage } from './Analyze.js';
+import { AttackersPage } from './Attackers.js';
 import { LiveActivityPage } from './Live.js';
 import { LogsPage } from './Logs.js';
 import { ProfilesPage } from './Profiles.js';
@@ -19,6 +20,7 @@ export function App() {
     const titles = {
       dashboard: "Honeypot Director Dashboard",
       analyze: "Honeypot Director Analyze",
+      attackers: "Honeypot Director Attackers",
       live: "Honeypot Director Live Monitor",
       whitelist: "Honeypot Director Whitelist",
       blacklist: "Honeypot Director Blacklist",
@@ -82,6 +84,8 @@ export function App() {
   let pageNode = null;
   if (page === "dashboard") {
     pageNode = h(DashboardPage, { session, onLogout: handleLogout, navigateClick });
+  } else if (page === "attackers") {
+    pageNode = h(AttackersPage, { session, onLogout: handleLogout, navigateClick });
   } else if (page === "analyze") {
     pageNode = h(AnalyzePage, { session, onLogout: handleLogout, navigateClick });
   } else if (page === "live") {

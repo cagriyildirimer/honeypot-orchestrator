@@ -5293,3 +5293,42 @@ input:checked + .toggle-slider:before {
 .session-step.type-ssh_command .step-text,
 .session-step.type-telnet_command .step-text { color: #68d391; }
 .session-step.type-login_success .step-type { color: #f6ad55; }
+
+/* ---- Attackers page ---- */
+.table-shell td .mono, .table-shell td strong.mono { white-space: nowrap; }
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; overflow-wrap: anywhere; }
+.clickable-row { cursor: pointer; }
+.clickable-row:hover { background: var(--surface-subtle); }
+tr.attacker-interactive td:first-child { box-shadow: inset 3px 0 0 #f6ad55; }
+.chip-success { color: #68d391; }
+.attacker-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 18px; }
+.attck-summary { display: flex; flex-wrap: wrap; gap: 8px; }
+.attck-card {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-subtle);
+  color: var(--text);
+  text-decoration: none;
+  font-size: 12.5px;
+  min-width: 180px;
+}
+.attck-card:hover { border-color: var(--border-strong); }
+.attck-tactic { font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+.attck-count { font-size: 11px; color: var(--muted-strong); }
+.attck-chips { display: inline-flex; flex-wrap: wrap; gap: 4px; margin-left: 6px; vertical-align: middle; }
+.attck-chip {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  color: var(--muted-strong);
+  text-decoration: none;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+.attck-chip:hover { color: var(--text); border-color: var(--border-strong); }
+.attacker-timeline { max-height: 70vh; }
+.attacker-timeline .session-step { grid-template-columns: 170px 100px 170px minmax(0, 1fr); }

@@ -1,7 +1,7 @@
 // Run with: cd frontend && node --test src/__tests__/*.test.js
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { parseCounterValue, geoPointLabel } from "../lib/display.js";
+import { parseCounterValue, geoPointLabel, attackerIPFromPath } from "../lib/display.js";
 
 test("parseCounterValue animates only plain numbers", () => {
   assert.equal(parseCounterValue(12), 12);
@@ -39,4 +39,13 @@ test("geoPointLabel uses safe defaults for missing fields", () => {
   assert.equal(geoPointLabel({}), "Unknown (0 events - IP: -)");
   assert.equal(geoPointLabel(null), "Unknown (0 events - IP: -)");
   assert.equal(geoPointLabel({ city: "Ankara", country: "Turkey", count: 3, ip: "198.51.100.7" }), "Ankara, Turkey (3 events - IP: 198.51.100.7)");
+});
+
+test("attackerIPFromPath", () => {
+  assert.equal(attackerIPFromPath("/attackers"), "");
+  assert.equal(attackerIPFromPath("/attackers/"), "");
+  assert.equal(attackerIPFromPath("/attackers/203.0.113.9"), "203.0.113.9");
+  assert.equal(attackerIPFromPath("/attackers/2001%3Adb8%3A%3A1"), "2001:db8::1");
+  assert.equal(attackerIPFromPath("/attackers/%E0%A4%A"), "");
+  assert.equal(attackerIPFromPath("/attackers/a/b"), "");
 });

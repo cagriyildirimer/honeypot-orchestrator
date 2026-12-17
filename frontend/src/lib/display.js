@@ -32,3 +32,19 @@ export function geoPointLabel(d) {
   const ip = escapeHtml(p.ip ? p.ip : "-");
   return `${city}${country} (${count} events - IP: ${ip})`;
 }
+
+/**
+ * IP of an attacker profile URL (/attackers/<ip>), or "" for the list or a
+ * malformed path.
+ * @param {string} pathname
+ * @returns {string}
+ */
+export function attackerIPFromPath(pathname) {
+  const m = /^\/attackers\/([^/]+)\/?$/.exec(pathname || "");
+  if (!m) return "";
+  try {
+    return decodeURIComponent(m[1]);
+  } catch (e) {
+    return "";
+  }
+}
