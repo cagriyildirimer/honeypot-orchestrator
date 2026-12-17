@@ -20,15 +20,15 @@ import (
 )
 
 type Server struct {
-	db            *database.DB
-	config        *config.AppConfig
-	logger        *logger.EventLogger
-	defense       *defense.DefenseSystem
-	orch          *services.Orchestrator
-	csrfTokens    map[string]time.Time
-	csrfMu        sync.RWMutex
-	loginAttempts map[string][]time.Time
-	loginMu       sync.Mutex
+	db              *database.DB
+	config          *config.AppConfig
+	logger          *logger.EventLogger
+	defense         *defense.DefenseSystem
+	orch            *services.Orchestrator
+	csrfTokens      map[string]time.Time
+	csrfMu          sync.RWMutex
+	loginAttempts   map[string][]time.Time
+	loginMu         sync.Mutex
 	alertStreamer   *AlertStreamer
 	siemForwarder   *siem.Forwarder
 	statsCache      map[string]interface{}

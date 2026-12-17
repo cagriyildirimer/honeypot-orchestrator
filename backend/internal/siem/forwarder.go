@@ -217,7 +217,7 @@ func (f *Forwarder) ForwardTo(target SiemTarget, evt *database.Event) error {
 				f.mu.Lock()
 				if existing := f.tcpConns[key]; existing != nil {
 					newConn.Close() // Close duplicate connection
-					conn = existing  // Reuse existing connection
+					conn = existing // Reuse existing connection
 				} else {
 					f.tcpConns[key] = newConn
 					conn = newConn

@@ -382,7 +382,7 @@ func (s *Server) HandleExportIocSTIX(w http.ResponseWriter, r *http.Request) {
 	}
 
 	nowStr := time.Now().UTC().Format(time.RFC3339)
-	bundleID := fmt.Sprintf("bundle--%s", generateStixID("bundle-"+nowStr)[11:])
+	bundleID := fmt.Sprintf("bundle--%s", generateStixID("bundle-" + nowStr)[11:])
 
 	var objects []stixIndicator
 	for _, row := range iocs {
