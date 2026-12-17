@@ -1,5 +1,22 @@
 # Honeypot Orchestrator - Memory & Next Steps
 
+## 2026-12-17 — D adımı (bot/insan sınıflandırması)
+
+- `web/classify.go`: IP başına puan, sınıf (human, likely_human, unknown, bot, scanner) ve gerekçeler.
+  - Sinyaller: yem kullanımı veya okunması, PTY yazma ritmi (tuş tuş ve tuşlar arası ortanca ms), komutlar arası ortanca bekleme, yalnızca exec, otomasyon kütüphanesi istemcisi (Go, paramiko, libssh...), şifre sayısı (spraying), giriş yapmadan yoklama veya exploit.
+  - Eşikler: ≥60 human, ≥25 likely_human, ≤-25 bot.
+- Yazma ritmi: TTYRecorder tuş ve satır parçalarını sayıyor; kayıt kaydedilirken `tty_input_profile` olayı atılıyor (oturum kimliği elle eklenerek).
+- API:
+  - `/api/attackers?class=real|all|human|...` filtresi ve `classes` sayıları.
+  - Satırlarda `class`, `class_score` ve `class_reasons` alanları.
+  - Profil yanıtı da sınıflandırılıyor.
+- Panel:
+  - Dashboard'un üstünde "Real attackers (last 24h)" paneli.
+  - Attackers listesi varsayılan olarak `real` filtresiyle açılıyor.
+  - Profilde "Person or bot?" bölümü.
+- Gerçek denemede insan, sprayer, betikli shell ve tarayıcı doğru ayrıldı (127.0.0.2–5).
+- Bilinen sınır: telnet satır modunda tuş ritmi yok; orada yalnızca bekleme süresi ve yem sinyalleri kullanılıyor.
+
 ## 2026-12-17 — E adımı tamam (giriş kapısı, yemler, persona)
 
 - Ortak kimlik politikası: `services/credentials.go` ve `tcp/login.go`. SSH, Telnet ve FTP kullanıyor; MSSQL ve LDAP'ta yem kullanımı yalnızca işaretleniyor.
