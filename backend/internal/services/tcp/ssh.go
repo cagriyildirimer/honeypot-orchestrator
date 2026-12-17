@@ -107,25 +107,34 @@ func (s *SSHHoneypot) Start(ctx context.Context) error {
 
 	config := &ssh.ServerConfig{
 		PasswordCallback: func(conn ssh.ConnMetadata, password []byte) (*ssh.Permissions, error) {
-			srcIP, _, _ := net.SplitHostPort(conn.RemoteAddr().String())
+			srcIP, srcPortStr, _ := net.SplitHostPort(conn.RemoteAddr().String())
+			var srcPort int
+			fmt.Sscanf(srcPortStr, "%d", &srcPort)
 			s.attemptsMu.Lock()
 			s.attempts[srcIP]++
 			count := s.attempts[srcIP]
 			s.attemptsMu.Unlock()
 
 			passStr := string(password)
+			// Allow authentication on 2nd attempt if non-empty
+			accepted := count >= 2 && len(strings.TrimSpace(conn.User())) > 0 && len(strings.TrimSpace(passStr)) > 0
+			outcome := "Access Denied"
+			if accepted {
+				outcome = "Accepted"
+			}
 			s.baseService.LogEvent("login_attempt", map[string]interface{}{
 				"src_ip":   srcIP,
-				"src_port": 0,
+				"src_port": srcPort,
 				"profile":  s.profile.Load().Name,
 				"username": conn.User(),
 				"password": passStr,
-				"summary":  fmt.Sprintf("SSH Login attempted for username='%s' password='%s' (Access Denied)", conn.User(), passStr),
+				"accepted": accepted,
+				"summary":  fmt.Sprintf("SSH Login attempted for username='%s' password='%s' (%s)", conn.User(), passStr, outcome),
 			})
 
-			// Allow authentication on 2nd attempt if non-empty
-			if count >= 2 && len(strings.TrimSpace(conn.User())) > 0 && len(strings.TrimSpace(passStr)) > 0 {
-				return nil, nil
+			if accepted {
+				// The accepted password is carried to login_success.
+				return &ssh.Permissions{Extensions: map[string]string{"password": passStr}}, nil
 			}
 
 			return nil, fmt.Errorf("password rejected")
@@ -164,8 +173,12 @@ func (s *SSHHoneypot) handleRawConn(ctx context.Context, conn net.Conn) error {
 	// socket forever. After authentication the same wrapper enforces an
 	// idle timeout and a maximum session length.
 	start := time.Now()
-	dc := newDeadlineConn(conn, sshIdleTimeout, start.Add(sshHandshakeTimeout))
+	cc := newCaptureConn(conn)
+	dc := newDeadlineConn(cc, sshIdleTimeout, start.Add(sshHandshakeTimeout))
 	sshConn, chans, reqs, err := ssh.NewServerConn(dc, s.config)
+	// The client's version and KEXINIT are sent before authentication, so
+	// they are known even when the handshake or every login failed.
+	s.logClientFingerprint(conn, cc.captured(), srcIP, srcPort)
 	if err != nil {
 		s.baseService.LogEvent("client_disconnected", map[string]interface{}{
 			"src_ip":   srcIP,
@@ -176,11 +189,19 @@ func (s *SSHHoneypot) handleRawConn(ctx context.Context, conn net.Conn) error {
 	dc.setAbsolute(start.Add(sshMaxSession))
 	defer sshConn.Close()
 
+	password := ""
+	if sshConn.Permissions != nil {
+		password = sshConn.Permissions.Extensions["password"]
+	}
+	if sess := s.baseService.SessionForConn(conn); sess != nil {
+		sess.SetAttr("username", sshConn.User())
+	}
 	s.baseService.LogEvent("login_success", map[string]interface{}{
 		"src_ip":   srcIP,
 		"src_port": srcPort,
 		"profile":  s.profile.Load().Name,
 		"username": sshConn.User(),
+		"password": password,
 		"summary":  fmt.Sprintf("SSH Authentication succeeded for user '%s'", sshConn.User()),
 	})
 
@@ -314,12 +335,17 @@ func readLine(reader *bufio.Reader, channel ssh.Channel) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		if b == '\n' {
+		// An interactive client with a PTY sends CR for Enter; scripts and
+		// piped input send LF or CRLF. All three end the line (a CRLF pair
+		// that arrives in one read counts once).
+		if b == '\n' || b == '\r' {
+			if b == '\r' && reader.Buffered() > 0 {
+				if next, err := reader.Peek(1); err == nil && (next[0] == '\n' || next[0] == 0) {
+					_, _ = reader.ReadByte()
+				}
+			}
 			_, _ = channel.Write([]byte{'\r', '\n'})
 			break
-		}
-		if b == '\r' {
-			continue
 		}
 		if b == 127 || b == 8 { // Backspace
 			if len(line) > 0 {
@@ -463,4 +489,31 @@ func init() {
 
 func (s *SSHHoneypot) PortNameHost() string {
 	return s.baseService.PortNameHost()
+}
+
+// logClientFingerprint logs the SSH client identification and HASSH, and
+// records them on the session.
+func (s *SSHHoneypot) logClientFingerprint(conn net.Conn, hello []byte, srcIP string, srcPort int) {
+	fp, ok := parseSSHClientHello(hello)
+	if fp.ClientVersion == "" {
+		return
+	}
+	fields := map[string]interface{}{
+		"src_ip":         srcIP,
+		"src_port":       srcPort,
+		"client_version": fp.ClientVersion,
+		"summary":        fmt.Sprintf("SSH client %s", fp.ClientVersion),
+	}
+	if sess := s.baseService.SessionForConn(conn); sess != nil {
+		sess.SetAttr("client_version", fp.ClientVersion)
+		if ok {
+			sess.SetAttr("hassh", fp.HASSH)
+		}
+	}
+	if ok {
+		fields["hassh"] = fp.HASSH
+		fields["hassh_algorithms"] = fp.HASSHAlgorithms
+		fields["summary"] = fmt.Sprintf("SSH client %s (HASSH %s)", fp.ClientVersion, fp.HASSH)
+	}
+	s.baseService.LogEvent("ssh_client_fingerprint", fields)
 }

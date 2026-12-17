@@ -63,9 +63,14 @@ func (el *EventLogger) Log(evt map[string]interface{}) {
 		summary = &val
 	}
 
+	var sessionID *string
+	if val, ok := evt["session_id"].(string); ok && validSessionID(val) {
+		sessionID = &val
+	}
+
 	detailsMap := make(map[string]interface{})
 	for k, v := range evt {
-		if k != "service" && k != "event_type" && k != "src_ip" && k != "src_port" && k != "summary" && k != "timestamp" {
+		if k != "service" && k != "event_type" && k != "src_ip" && k != "src_port" && k != "summary" && k != "timestamp" && k != "session_id" {
 			detailsMap[sanitizeText(k)] = sanitizeValue(v)
 		}
 	}
@@ -85,6 +90,7 @@ func (el *EventLogger) Log(evt map[string]interface{}) {
 		SrcPort:   srcPort,
 		Summary:   summary,
 		Details:   details,
+		SessionID: sessionID,
 	}
 
 	// Also print to stdout matching python log statement
@@ -175,6 +181,14 @@ func NewDiscardLogger() *EventLogger {
 	return NewEventLogger(nil, 1024, nil)
 }
 
+// NewCaptureLogger returns a logger whose events are delivered on the
+// returned channel instead of being written anywhere. It is meant for tests
+// of components that log; a full channel drops events like the real queue.
+func NewCaptureLogger(size int) (*EventLogger, <-chan *database.Event) {
+	q := make(chan *database.Event, size)
+	return &EventLogger{queue: q}, q
+}
+
 func writeBatchWithFallback(db eventInserter, batch []*database.Event) (written, dropped int) {
 	ctx, cancel := context.WithTimeout(context.Background(), dbWriteTimeout)
 	err := db.InsertEventsBatch(ctx, batch)
@@ -201,4 +215,20 @@ func writeBatchWithFallback(db eventInserter, batch []*database.Event) (written,
 func (el *EventLogger) Close() {
 	el.cancel()
 	el.wg.Wait()
+}
+
+// validSessionID accepts the IDs produced by services.NewSessionID (and any
+// other short lowercase hex token) and nothing else, so attacker input can
+// never reach the session_id column.
+func validSessionID(id string) bool {
+	if len(id) == 0 || len(id) > 32 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
 }

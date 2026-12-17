@@ -258,6 +258,12 @@ type BaseTCPService struct {
 	limiter       *connLimiter
 	tarpitLimiter *connLimiter
 	limitSampler  limitSampler
+
+	// sessions maps "ip:port" of each open connection to its Session, so
+	// LogEvent can tag events with the session ID without every protocol
+	// handler having to pass it along.
+	sessMu   sync.Mutex
+	sessions map[string]*Session
 }
 
 func NewBaseTCPService(
@@ -420,6 +426,8 @@ func (s *BaseTCPService) acceptLoop() {
 			defer s.wg.Done()
 			defer s.limiter.release(ip)
 			defer s.untrackConn(c)
+			sess := s.openSession(ip, port)
+			defer s.closeSession(sess)
 			defer func() {
 				if r := recover(); r != nil {
 					log.Printf("[%s] Panic recovered in connection handler for %s:%d: %v\n%s", s.name, ip, port, r, debug.Stack())
@@ -557,13 +565,32 @@ func (s *BaseTCPService) tarpitConnection(conn net.Conn, peerIP string, peerPort
 	})
 }
 
+// LogEvent logs an event of this service. When the event names the peer
+// (src_ip and src_port) of an open connection, it is tagged with that
+// connection's session ID.
 func (s *BaseTCPService) LogEvent(eventType string, fields map[string]interface{}) {
+	s.logEvent(eventType, fields, true)
+}
+
+func (s *BaseTCPService) logEvent(eventType string, fields map[string]interface{}, attachSession bool) {
 	payload := map[string]interface{}{
 		"service":    s.name,
 		"event_type": eventType,
 	}
 	for k, v := range fields {
 		payload[k] = v
+	}
+	if attachSession {
+		if _, has := payload["session_id"]; !has {
+			ip, _ := fields["src_ip"].(string)
+			port, _ := fields["src_port"].(int)
+			if ip != "" && port != 0 {
+				if sess := s.SessionFor(ip, port); sess != nil {
+					payload["session_id"] = sess.ID
+					sess.events.Add(1)
+				}
+			}
+		}
 	}
 	s.logger.Log(payload)
 

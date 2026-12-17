@@ -39,6 +39,13 @@ var baseSchema = []string{
 	`CREATE INDEX IF NOT EXISTS idx_events_src_ip ON events(src_ip);`,
 	`CREATE INDEX IF NOT EXISTS idx_events_service ON events(service);`,
 	`CREATE INDEX IF NOT EXISTS idx_events_event_type ON events(event_type);`,
+	// Attacker session tracking. Adding a nullable column without a default
+	// is a catalog-only change; the index is built CONCURRENTLY so a large
+	// events table keeps accepting writes. A build that failed half-way
+	// leaves an INVALID index behind, which is dropped and rebuilt.
+	`ALTER TABLE events ADD COLUMN IF NOT EXISTS session_id VARCHAR(32);`,
+	sqlDropInvalidSessionIndex,
+	`CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_events_session_id ON events(session_id) WHERE session_id IS NOT NULL;`,
 	`CREATE TABLE IF NOT EXISTS users (
 		id SERIAL PRIMARY KEY,
 		username VARCHAR(255) UNIQUE NOT NULL,
@@ -90,6 +97,20 @@ var baseSchema = []string{
 		applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 	);`,
 }
+
+// sqlDropInvalidSessionIndex removes idx_events_session_id when an earlier
+// CREATE INDEX CONCURRENTLY was interrupted and left it INVALID.
+const sqlDropInvalidSessionIndex = `
+DO $$
+BEGIN
+	IF EXISTS (
+		SELECT 1 FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+		WHERE c.relname = 'idx_events_session_id' AND NOT i.indisvalid
+	) THEN
+		DROP INDEX idx_events_session_id;
+	END IF;
+END
+$$;`
 
 // sqlSystemSettingsText widens a legacy VARCHAR(255) setting_value. Guarded,
 // so it neither fails nor takes a lock when the column is already TEXT.

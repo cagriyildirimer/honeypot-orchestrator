@@ -340,6 +340,11 @@ func buildFilterSQL(queryValues map[string][]string) (string, []interface{}) {
 		args = append(args, eventFilter)
 		argIdx++
 	}
+	if vals := queryValues["session_id"]; len(vals) > 0 && validSessionIDParam(strings.TrimSpace(vals[0])) {
+		conds = append(conds, fmt.Sprintf("session_id = $%d", argIdx))
+		args = append(args, strings.TrimSpace(vals[0]))
+		argIdx++
+	}
 	if srcIPFilter != "" {
 		conds = append(conds, fmt.Sprintf("src_ip = $%d", argIdx))
 		args = append(args, srcIPFilter)
@@ -413,6 +418,9 @@ func formatEventMap(evt database.Event) map[string]interface{} {
 		"src_port":   evt.SrcPort,
 		"summary":    evt.Summary,
 		"src_mac":    "N/A",
+	}
+	if evt.SessionID != nil {
+		eventData["session_id"] = *evt.SessionID
 	}
 	if evt.SrcIP != nil {
 		eventData["src_mac"] = ResolveMAC(*evt.SrcIP)
@@ -636,7 +644,7 @@ func (s *Server) HandleEvents(w http.ResponseWriter, r *http.Request) {
 
 	whereClause, args := buildFilterSQL(queryVals)
 
-	query := "SELECT id, timestamp, service, event_type, src_ip, src_port, summary, details FROM events"
+	query := "SELECT id, timestamp, service, event_type, src_ip, src_port, summary, details, session_id FROM events"
 	if whereClause != "" {
 		query += " WHERE " + whereClause
 	}
@@ -657,7 +665,7 @@ func (s *Server) HandleEvents(w http.ResponseWriter, r *http.Request) {
 	var events []map[string]interface{}
 	for rows.Next() {
 		var evt database.Event
-		if err := rows.Scan(&evt.ID, &evt.Timestamp, &evt.Service, &evt.EventType, &evt.SrcIP, &evt.SrcPort, &evt.Summary, &evt.Details); err != nil {
+		if err := rows.Scan(&evt.ID, &evt.Timestamp, &evt.Service, &evt.EventType, &evt.SrcIP, &evt.SrcPort, &evt.Summary, &evt.Details, &evt.SessionID); err != nil {
 			log.Println("Error scanning event row:", err)
 			continue
 		}

@@ -156,6 +156,10 @@ func (s *Server) StartServer(ctx context.Context) error {
 		r.Get("/api/threat-intel", s.HandleThreatIntel)
 		r.Get("/api/analyze", s.HandleAnalyze)
 		r.Get("/api/events", s.HandleEvents)
+		r.Get("/api/attackers", s.HandleAttackers)
+		r.Get("/api/attackers/{ip}", s.HandleAttacker)
+		r.Get("/api/attackers/{ip}/timeline", s.HandleAttackerTimeline)
+		r.Get("/api/sessions/{id}", s.HandleSessionDetail)
 		r.Get("/api/stats", s.HandleStats)
 		r.Get("/api/alerts/stream", s.alertStreamer.ServeHTTP)
 

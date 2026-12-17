@@ -22,6 +22,8 @@ type Event struct {
 	SrcPort   *int            `json:"src_port"`
 	Summary   *string         `json:"summary"`
 	Details   json.RawMessage `json:"details"`
+	// SessionID links the events of one attacker connection (TCP only).
+	SessionID *string `json:"session_id,omitempty"`
 }
 
 // DB bundles two connection pools:
@@ -187,8 +189,8 @@ func (db *DB) ingest() *pgxpool.Pool {
 
 func (db *DB) InsertEvent(ctx context.Context, evt *Event) error {
 	query := `
-		INSERT INTO events (timestamp, service, event_type, src_ip, src_port, summary, details)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)
+		INSERT INTO events (timestamp, service, event_type, src_ip, src_port, summary, details, session_id)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 		RETURNING id
 	`
 	var detailsVal interface{}
@@ -206,6 +208,7 @@ func (db *DB) InsertEvent(ctx context.Context, evt *Event) error {
 		evt.SrcPort,
 		evt.Summary,
 		detailsVal,
+		evt.SessionID,
 	).Scan(&evt.ID)
 
 	return err
@@ -235,13 +238,14 @@ func (db *DB) InsertEventsBatch(ctx context.Context, events []*Event) error {
 			evt.SrcPort,
 			evt.Summary,
 			detailsVal,
+			evt.SessionID,
 		}
 	}
 
 	_, err := db.ingest().CopyFrom(
 		ctx,
 		pgx.Identifier{"events"},
-		[]string{"timestamp", "service", "event_type", "src_ip", "src_port", "summary", "details"},
+		[]string{"timestamp", "service", "event_type", "src_ip", "src_port", "summary", "details", "session_id"},
 		pgx.CopyFromRows(entries),
 	)
 	return err

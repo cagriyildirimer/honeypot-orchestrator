@@ -100,3 +100,19 @@ func TestWriteBatchFallsBackToSingleInserts(t *testing.T) {
 		t.Fatalf("unexpected single inserts: %v", f.inserted)
 	}
 }
+
+func TestLogExtractsSessionID(t *testing.T) {
+	el := &EventLogger{queue: make(chan *database.Event, 2)}
+	el.Log(map[string]interface{}{"service": "s", "event_type": "e", "session_id": "018c1a2b3c4d5e6f7a8b"})
+	el.Log(map[string]interface{}{"service": "s", "event_type": "e", "session_id": "x'; DROP TABLE events;--"})
+	good, bad := <-el.queue, <-el.queue
+	if good.SessionID == nil || *good.SessionID != "018c1a2b3c4d5e6f7a8b" {
+		t.Fatalf("session id not extracted: %v", good.SessionID)
+	}
+	if bytes.Contains(good.Details, []byte("session_id")) {
+		t.Fatalf("session id duplicated in details: %s", good.Details)
+	}
+	if bad.SessionID != nil {
+		t.Fatalf("invalid session id accepted: %q", *bad.SessionID)
+	}
+}
