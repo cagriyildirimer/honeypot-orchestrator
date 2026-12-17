@@ -1,5 +1,13 @@
 # Honeypot Orchestrator - Memory & Next Steps
 
+## 2026-12-17 — Yön değişikliği ve A adımı (oturum/saldırgan modeli)
+
+- Ürün hedefi: iç ağ + internet, bot değil gerçek saldırgan, saldırganı komut düzeyinde adım adım takip. Yeni sıra `docs/roadmap/ROADMAP.md` başında (A–G).
+- A tamam: her TCP bağlantısına `session_id` (events kolonu + kısmi indeks, CONCURRENTLY), `session_end` özet olayı, SSH istemci sürümü + HASSH (`ssh_client_fingerprint`), başarılı girişte kullanılan şifre.
+- Yeni API: `/api/attackers`, `/api/attackers/{ip}`, `/api/attackers/{ip}/timeline`, `/api/sessions/{id}`; `/api/events?session_id=`.
+- Kritik hata düzeltildi: SSH shell yalnızca `\n` ile satır bitiriyordu; gerçek interaktif istemci (`\r`) donuyor, hiçbir komut kaydedilmiyordu.
+- Sıradaki: B (TTY kaydı + replay), C (saldırgan sayfası — frontend henüz bu API'leri kullanmıyor).
+
 ## 2026-12-17 — Dalga 1 commit'lendi
 
 - Değişiklik seti 6 commit'e bölündü (db, services, gofmt, deploy, frontend, docs); ara commit'lerin her biri tek başına derleniyor.

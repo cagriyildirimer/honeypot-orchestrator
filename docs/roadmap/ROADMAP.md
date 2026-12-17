@@ -3,6 +3,21 @@
 Tarih: 2026-12-09 · Temel: `fix/audit-hardening` @ `e04475f`
 Kaynak raporlar: review-backend.md (K, 27), review-protocols.md (D, 58), review-frontend.md (E, 27), review-devops.md (B, 22), review-testing.md (S, 20), review-security.md (M, 19), research-threat-intel.md (Z).
 
+## Yön değişikliği (2026-12-17)
+Hedef: hem iç ağ hem internet, en inandırıcı hali; bot toplamak değil, gerçek saldırganı görmek ve komut düzeyinde adım adım takip etmek. Aşağıdaki fazların önceliği bu sıraya göre yeniden düzenlendi:
+
+| Adım | İçerik | Durum |
+|---|---|---|
+| A | Oturum ve saldırgan modeli: `session_id`, HASSH, saldırgan/oturum API'leri | Tamam |
+| B | SSH/Telnet TTY kaydı ve tekrar oynatma (zamanlamalı, silinen tuşlar dahil) | |
+| C | Saldırgan sayfası ve zaman çizelgesi (MITRE etiketli) | |
+| D | Bot/insan sınıflandırması, dashboard'da varsayılan "gerçek saldırılar" görünümü | |
+| E | Yem (breadcrumb) tabanlı giriş kapısı; persona tutarlılığı (sabit NTLM challenge, "2. denemede her parola", `help` izleri) | |
+| F | İzolasyon (aşağıdaki Faz 2) | |
+| G | Yüksek etkileşimli, tek kullanımlık, kayıtlı sandbox | |
+
+Faz 3'teki bot odaklı işler (Mirai akışı vb.) yalnızca sınıflandırma için gerektiği kadar yapılacak.
+
 ## Genel durum
 - build / vet / `test -race` temiz, 40 test geçiyor ama kapsam düşük (web %3, parser'lar %0). 17 dosya gofmt'siz. CI yok.
 - Önceki SSRF / FTP bounce / XFF düzeltmeleri atlatma testlerinden büyük ölçüde geçti (Murat).
