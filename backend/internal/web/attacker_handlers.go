@@ -1,8 +1,12 @@
 package web
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -448,10 +452,112 @@ func (s *Server) HandleSessionDetail(w http.ResponseWriter, r *http.Request) {
 	if len(events) > 0 {
 		srcIP = events[0]["src_ip"]
 	}
+	recs, err := s.db.GetTTYRecordings(ctx, id, false)
+	if err != nil {
+		log.Println("Error listing TTY recordings:", err)
+	}
+	if recs == nil {
+		recs = []*database.TTYRecording{}
+	}
+
 	JSONResponse(w, http.StatusOK, map[string]interface{}{
-		"session":   summary,
-		"src_ip":    srcIP,
-		"truncated": truncated,
-		"events":    events,
+		"recordings": recs,
+		"session":    summary,
+		"src_ip":     srcIP,
+		"truncated":  truncated,
+		"events":     events,
 	})
+}
+
+// maxCastBytes bounds a decompressed recording served to the panel (the
+// recorder keeps at most services.TTYMaxFrameBytes of frames plus a header).
+const maxCastBytes = 2 << 20
+
+// HandleSessionTTY returns the keystroke recordings of a session.
+//
+//	GET /api/sessions/{id}/tty            JSON: [{meta, header, frames}]
+//	GET /api/sessions/{id}/tty?download=N asciicast v2 file of recording N
+func (s *Server) HandleSessionTTY(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	if !validSessionIDParam(id) {
+		JSONResponse(w, http.StatusBadRequest, map[string]string{"error": "invalid session id"})
+		return
+	}
+	recs, err := s.db.GetTTYRecordings(r.Context(), id, true)
+	if err != nil {
+		JSONResponse(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+
+	if dl := r.URL.Query().Get("download"); dl != "" {
+		n := safeInt(dl, -1, 0, len(recs)-1)
+		if n < 0 || n >= len(recs) {
+			JSONResponse(w, http.StatusNotFound, map[string]string{"error": "recording not found"})
+			return
+		}
+		cast, err := gunzipBounded(recs[n].CastGz, maxCastBytes)
+		if err != nil {
+			JSONResponse(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		w.Header().Set("Content-Type", "application/x-asciicast")
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="session-%s-%d.cast"`, id, n))
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(cast)
+		return
+	}
+
+	out := []map[string]interface{}{}
+	for _, rec := range recs {
+		cast, err := gunzipBounded(rec.CastGz, maxCastBytes)
+		if err != nil {
+			log.Printf("Skipping unreadable TTY recording %d: %v\n", rec.ID, err)
+			continue
+		}
+		header, frames := parseCast(cast)
+		rec.CastGz = nil
+		out = append(out, map[string]interface{}{
+			"meta":   rec,
+			"header": header,
+			"frames": frames,
+		})
+	}
+	JSONResponse(w, http.StatusOK, map[string]interface{}{"session_id": id, "recordings": out})
+}
+
+func gunzipBounded(data []byte, max int64) ([]byte, error) {
+	zr, err := gzip.NewReader(bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	defer zr.Close()
+	out, err := io.ReadAll(io.LimitReader(zr, max+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(out)) > max {
+		return nil, fmt.Errorf("recording exceeds %d bytes", max)
+	}
+	return out, nil
+}
+
+// parseCast splits an asciicast v2 document into its header and frames.
+func parseCast(cast []byte) (map[string]interface{}, []json.RawMessage) {
+	lines := bytes.Split(cast, []byte{'\n'})
+	header := map[string]interface{}{}
+	frames := []json.RawMessage{}
+	for i, line := range lines {
+		if len(bytes.TrimSpace(line)) == 0 {
+			continue
+		}
+		if i == 0 {
+			_ = json.Unmarshal(line, &header)
+			continue
+		}
+		if json.Valid(line) {
+			frames = append(frames, json.RawMessage(line))
+		}
+	}
+	return header, frames
 }

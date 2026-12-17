@@ -537,3 +537,60 @@ func (db *DB) GetAuditLogs(ctx context.Context, limit int) ([]AuditLogEntry, err
 	}
 	return logs, rows.Err()
 }
+
+// TTYRecording is a keystroke-level recording of one interactive channel.
+// CastGz is a gzip-compressed asciicast v2 document.
+type TTYRecording struct {
+	ID         int64     `json:"id"`
+	SessionID  string    `json:"session_id"`
+	Channel    int       `json:"channel"`
+	Service    string    `json:"service"`
+	SrcIP      string    `json:"src_ip"`
+	StartedAt  time.Time `json:"started_at"`
+	DurationMs int64     `json:"duration_ms"`
+	Width      int       `json:"width"`
+	Height     int       `json:"height"`
+	BytesIn    int64     `json:"bytes_in"`
+	BytesOut   int64     `json:"bytes_out"`
+	Truncated  bool      `json:"truncated"`
+	CastGz     []byte    `json:"-"`
+}
+
+// InsertTTYRecording stores a recording on the ingest pool.
+func (db *DB) InsertTTYRecording(ctx context.Context, r *TTYRecording) error {
+	return db.ingest().QueryRow(ctx, `
+		INSERT INTO tty_recordings (session_id, channel, service, src_ip, started_at, duration_ms,
+			width, height, bytes_in, bytes_out, truncated, cast_gz)
+		VALUES ($1, $2, $3, NULLIF($4, ''), $5, $6, $7, $8, $9, $10, $11, $12)
+		RETURNING id`,
+		r.SessionID, r.Channel, r.Service, r.SrcIP, r.StartedAt, r.DurationMs,
+		r.Width, r.Height, r.BytesIn, r.BytesOut, r.Truncated, r.CastGz,
+	).Scan(&r.ID)
+}
+
+// GetTTYRecordings returns the recordings of a session, oldest first. When
+// withData is false CastGz is left empty.
+func (db *DB) GetTTYRecordings(ctx context.Context, sessionID string, withData bool) ([]*TTYRecording, error) {
+	data := "''::bytea"
+	if withData {
+		data = "cast_gz"
+	}
+	rows, err := db.Pool.Query(ctx, `
+		SELECT id, session_id, channel, service, COALESCE(src_ip, ''), started_at, duration_ms,
+			width, height, bytes_in, bytes_out, truncated, `+data+`
+		FROM tty_recordings WHERE session_id = $1 ORDER BY started_at, id LIMIT 64`, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*TTYRecording
+	for rows.Next() {
+		r := &TTYRecording{}
+		if err := rows.Scan(&r.ID, &r.SessionID, &r.Channel, &r.Service, &r.SrcIP, &r.StartedAt, &r.DurationMs,
+			&r.Width, &r.Height, &r.BytesIn, &r.BytesOut, &r.Truncated, &r.CastGz); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}

@@ -1,5 +1,6 @@
 const h = React.createElement;
 const { useEffect, useState, useRef, useMemo } = React;
+import { SessionReplay } from './SessionReplay.js';
 import { NAV_ITEMS, SETTINGS_ITEMS, isSettingsPage, APPEARANCE_THEMES } from '../utils.js';
 import { parseCounterValue, geoPointLabel } from '../lib/display.js';
 export function Skeleton(props) {
@@ -539,25 +540,40 @@ export function NotificationBell() {
 }
 
 export function EventDrawer(props) {
+  const [replayId, setReplayId] = React.useState(null);
+  const sessionId = props.event && typeof props.event.session_id === "string" ? props.event.session_id : "";
+  React.useEffect(() => setReplayId(null), [props.event]);
   if (!props.event) return null;
   return h(
-    "div",
-    { className: "drawer-overlay", onClick: props.onClose },
+    React.Fragment,
+    null,
     h(
       "div",
-      { className: "drawer", onClick: (e) => e.stopPropagation() },
+      { className: "drawer-overlay", onClick: props.onClose },
       h(
         "div",
-        { className: "drawer-header" },
-        h("h3", null, "Event Details"),
-        h("button", { className: "button secondary small", onClick: props.onClose }, "Close")
-      ),
-      h(
-        "div",
-        { className: "drawer-body" },
-        h("pre", { className: "json-viewer" }, JSON.stringify(props.event, null, 2))
+        { className: "drawer", onClick: (e) => e.stopPropagation() },
+        h(
+          "div",
+          { className: "drawer-header" },
+          h("h3", null, "Event Details"),
+          h(
+            "div",
+            { style: { display: "flex", gap: "8px" } },
+            sessionId
+              ? h("button", { className: "button small", onClick: () => setReplayId(sessionId) }, "Replay session")
+              : null,
+            h("button", { className: "button secondary small", onClick: props.onClose }, "Close")
+          )
+        ),
+        h(
+          "div",
+          { className: "drawer-body" },
+          h("pre", { className: "json-viewer" }, JSON.stringify(props.event, null, 2))
+        )
       )
-    )
+    ),
+    replayId ? h(SessionReplay, { sessionId: replayId, onClose: () => setReplayId(null) }) : null
   );
 }
 

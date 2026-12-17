@@ -51,7 +51,12 @@ func (db *DB) PurgeEventsBatch(ctx context.Context, cutoff time.Time, limit int)
 			return err
 		}
 		deleted = tag.RowsAffected()
-		return nil
+		// Recordings are few and large; they age out with their events.
+		_, err = tx.Exec(ctx, `
+			DELETE FROM tty_recordings
+			WHERE id IN (SELECT id FROM tty_recordings WHERE started_at < $1 ORDER BY started_at LIMIT $2)`,
+			cutoff, limit)
+		return err
 	})
 	return deleted, err
 }

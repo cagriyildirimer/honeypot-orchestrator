@@ -146,3 +146,14 @@ func (s *BaseTCPService) OpenSessions() int {
 	defer s.sessMu.Unlock()
 	return len(s.sessions)
 }
+
+// ListenAddr is the address the service is listening on ("" when stopped).
+// With port 0 it reveals the port the kernel picked (tests).
+func (s *BaseTCPService) ListenAddr() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.listener == nil {
+		return ""
+	}
+	return s.listener.Addr().String()
+}

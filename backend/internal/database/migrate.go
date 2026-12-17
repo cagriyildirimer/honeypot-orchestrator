@@ -46,6 +46,24 @@ var baseSchema = []string{
 	`ALTER TABLE events ADD COLUMN IF NOT EXISTS session_id VARCHAR(32);`,
 	sqlDropInvalidSessionIndex,
 	`CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_events_session_id ON events(session_id) WHERE session_id IS NOT NULL;`,
+	// Keystroke-level recordings of interactive shells (asciicast v2, gzip).
+	`CREATE TABLE IF NOT EXISTS tty_recordings (
+		id BIGSERIAL PRIMARY KEY,
+		session_id VARCHAR(32) NOT NULL,
+		channel INTEGER NOT NULL DEFAULT 0,
+		service VARCHAR(255) NOT NULL,
+		src_ip VARCHAR(255),
+		started_at TIMESTAMPTZ NOT NULL,
+		duration_ms BIGINT NOT NULL DEFAULT 0,
+		width INTEGER NOT NULL DEFAULT 80,
+		height INTEGER NOT NULL DEFAULT 24,
+		bytes_in BIGINT NOT NULL DEFAULT 0,
+		bytes_out BIGINT NOT NULL DEFAULT 0,
+		truncated BOOLEAN NOT NULL DEFAULT FALSE,
+		cast_gz BYTEA NOT NULL
+	);`,
+	`CREATE INDEX IF NOT EXISTS idx_tty_recordings_session ON tty_recordings(session_id);`,
+	`CREATE INDEX IF NOT EXISTS idx_tty_recordings_started ON tty_recordings(started_at);`,
 	`CREATE TABLE IF NOT EXISTS users (
 		id SERIAL PRIMARY KEY,
 		username VARCHAR(255) UNIQUE NOT NULL,

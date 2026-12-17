@@ -207,7 +207,11 @@ func (s *SSHHoneypot) handleRawConn(ctx context.Context, conn net.Conn) error {
 
 	go ssh.DiscardRequests(reqs)
 
+	// The session must be captured now: recordings are saved when a
+	// channel ends, which can be after the connection was unregistered.
+	sess := s.baseService.SessionForConn(conn)
 	var openChannels atomic.Int32
+	chanIdx := 0
 	for newChan := range chans {
 		if newChan.ChannelType() != "session" {
 			newChan.Reject(ssh.UnknownChannelType, "unknown channel type")
@@ -225,26 +229,51 @@ func (s *SSHHoneypot) handleRawConn(ctx context.Context, conn net.Conn) error {
 			continue
 		}
 
-		go func(ch ssh.Channel, reqs <-chan *ssh.Request) {
+		chanIdx++
+		go func(ch ssh.Channel, reqs <-chan *ssh.Request, idx int) {
 			defer openChannels.Add(-1)
-			shellStarted := false
+			// Everything the attacker types and sees on this channel is
+			// recorded for keystroke-level replay.
+			rec := services.NewTTYRecorder(80, 24, "", false)
+			rch := &recordedChannel{Channel: ch, rec: rec}
+			started := false
 			for req := range reqs {
 				ok := false
 				switch req.Type {
 				case "pty-req":
 					ok = true
-				case "shell":
-					// Only one shell per channel; a second one would
-					// race the first for the same input stream.
-					ok = !shellStarted
+					if pr, err := parsePtyRequest(req.Payload); err == nil {
+						rec.SetSize(int(pr.Columns), int(pr.Rows), sanitizeSSHField(pr.Term))
+					}
+				case "window-change":
+					ok = true
+					if wc, err := parseWindowChange(req.Payload); err == nil {
+						rec.Resize(int(wc.Columns), int(wc.Rows))
+					}
+				case "shell", "exec":
+					// Only one shell or command per channel; a second one
+					// would race the first for the same input stream.
+					ok = !started
 				}
 				req.Reply(ok, nil)
-				if req.Type == "shell" && ok {
-					shellStarted = true
-					go s.handleSession(ch, sshConn.User(), srcIP, srcPort)
+				if !ok || started || (req.Type != "shell" && req.Type != "exec") {
+					continue
+				}
+				started = true
+				if req.Type == "shell" {
+					go func() {
+						s.handleSession(rch, sshConn.User(), srcIP, srcPort)
+						s.baseService.SaveRecording(sess, rec, idx, "ssh shell")
+					}()
+				} else {
+					cmd := parseExecCommand(req.Payload)
+					go func() {
+						s.handleExec(rch, cmd, sshConn.User(), srcIP, srcPort)
+						s.baseService.SaveRecording(sess, rec, idx, "ssh exec")
+					}()
 				}
 			}
-		}(channel, requests)
+		}(channel, requests, chanIdx)
 	}
 
 	return nil
@@ -516,4 +545,46 @@ func (s *SSHHoneypot) logClientFingerprint(conn net.Conn, hello []byte, srcIP st
 		fields["summary"] = fmt.Sprintf("SSH client %s (HASSH %s)", fp.ClientVersion, fp.HASSH)
 	}
 	s.baseService.LogEvent("ssh_client_fingerprint", fields)
+}
+
+// handleExec runs a command sent with "ssh host cmd" (no shell). Commands
+// separated by ';' run one after the other, like sh -c would.
+func (s *SSHHoneypot) handleExec(channel ssh.Channel, cmd, username, srcIP string, srcPort int) {
+	defer channel.Close()
+	if rc, ok := channel.(*recordedChannel); ok {
+		rc.rec.Input([]byte(cmd + "\n"))
+	}
+	s.baseService.LogEvent("ssh_command", map[string]interface{}{
+		"src_ip":   srcIP,
+		"src_port": srcPort,
+		"profile":  s.profile.Load().Name,
+		"username": username,
+		"command":  cmd,
+		"mode":     "exec",
+		"summary":  fmt.Sprintf("SSH exec by '%s': %s", username, cmd),
+	})
+
+	isWindows := strings.Contains(s.profile.Load().Name, "windows")
+	currentDir := "/root"
+	if username != "root" {
+		currentDir = "/home/" + username
+	}
+	if isWindows {
+		currentDir = "C:\\Users\\" + username
+	}
+	for _, part := range strings.Split(cmd, ";") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		fields := strings.SplitN(part, " ", 2)
+		arg := ""
+		if len(fields) > 1 {
+			arg = fields[1]
+		}
+		if out := s.executeMockCommand(channel, strings.ToLower(fields[0]), arg, username, &currentDir, isWindows, srcIP, srcPort); out != "" {
+			_, _ = channel.Write([]byte(out))
+		}
+	}
+	_, _ = channel.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
 }

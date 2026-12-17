@@ -21,6 +21,8 @@ type EventLogger struct {
 	cancel    context.CancelFunc
 	wg        sync.WaitGroup
 	forwarder SiemForwarder
+	// recordings receives TTY recordings of a capture logger (tests).
+	recordings chan *database.TTYRecording
 }
 
 func NewEventLogger(db *database.DB, queueSize int, sf SiemForwarder) *EventLogger {
@@ -186,7 +188,34 @@ func NewDiscardLogger() *EventLogger {
 // of components that log; a full channel drops events like the real queue.
 func NewCaptureLogger(size int) (*EventLogger, <-chan *database.Event) {
 	q := make(chan *database.Event, size)
-	return &EventLogger{queue: q}, q
+	return &EventLogger{queue: q, recordings: make(chan *database.TTYRecording, size)}, q
+}
+
+// CapturedRecordings delivers the recordings saved through a capture logger.
+func (el *EventLogger) CapturedRecordings() <-chan *database.TTYRecording {
+	return el.recordings
+}
+
+// SaveRecording stores a TTY recording. It is called once, when an
+// interactive channel ends, from that channel's goroutine.
+func (el *EventLogger) SaveRecording(rec *database.TTYRecording) {
+	if rec == nil {
+		return
+	}
+	if el.db == nil {
+		if el.recordings != nil {
+			select {
+			case el.recordings <- rec:
+			default:
+			}
+		}
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), dbWriteTimeout)
+	defer cancel()
+	if err := el.db.InsertTTYRecording(ctx, rec); err != nil {
+		log.Printf("Dropping TTY recording of session %s: %v\n", rec.SessionID, err)
+	}
 }
 
 func writeBatchWithFallback(db eventInserter, batch []*database.Event) (written, dropped int) {

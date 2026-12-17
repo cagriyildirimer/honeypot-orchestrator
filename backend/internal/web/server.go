@@ -160,6 +160,7 @@ func (s *Server) StartServer(ctx context.Context) error {
 		r.Get("/api/attackers/{ip}", s.HandleAttacker)
 		r.Get("/api/attackers/{ip}/timeline", s.HandleAttackerTimeline)
 		r.Get("/api/sessions/{id}", s.HandleSessionDetail)
+		r.Get("/api/sessions/{id}/tty", s.HandleSessionTTY)
 		r.Get("/api/stats", s.HandleStats)
 		r.Get("/api/alerts/stream", s.alertStreamer.ServeHTTP)
 

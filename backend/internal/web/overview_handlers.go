@@ -735,7 +735,7 @@ func (s *Server) HandleOverview(w http.ResponseWriter, r *http.Request) {
 	whereClause, args := buildFilterSQL(queryVals)
 
 	var events []map[string]interface{}
-	eventsQuery := "SELECT id, timestamp, service, event_type, src_ip, src_port, summary, details FROM events"
+	eventsQuery := "SELECT id, timestamp, service, event_type, src_ip, src_port, summary, details, session_id FROM events"
 	if whereClause != "" {
 		eventsQuery += " WHERE " + whereClause
 	}
@@ -749,7 +749,7 @@ func (s *Server) HandleOverview(w http.ResponseWriter, r *http.Request) {
 	if err == nil {
 		for rows.Next() {
 			var evt database.Event
-			if err := rows.Scan(&evt.ID, &evt.Timestamp, &evt.Service, &evt.EventType, &evt.SrcIP, &evt.SrcPort, &evt.Summary, &evt.Details); err == nil {
+			if err := rows.Scan(&evt.ID, &evt.Timestamp, &evt.Service, &evt.EventType, &evt.SrcIP, &evt.SrcPort, &evt.Summary, &evt.Details, &evt.SessionID); err == nil {
 				events = append(events, formatEventMap(evt))
 			}
 		}

@@ -91,6 +91,12 @@ func (t *TelnetHoneypot) SetProfile(prof *profiles.HoneypotProfile) {
 }
 
 func (t *TelnetHoneypot) handleClient(ctx context.Context, conn net.Conn) error {
+	// Line-mode telnet clients echo locally, so typed input is part of what
+	// the attacker saw; the recording says so in its header.
+	rec := services.NewTTYRecorder(80, 24, "", true)
+	defer t.baseService.SaveRecording(t.baseService.SessionForConn(conn), rec, 0, "telnet")
+	conn = &recordedConn{Conn: conn, rec: rec}
+
 	remoteAddr := conn.RemoteAddr()
 	tcpAddr, ok := remoteAddr.(*net.TCPAddr)
 	if !ok {
