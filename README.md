@@ -107,6 +107,15 @@ HONEYPOT_TI_ABUSEIPDB_KEY=abuse_ipdb_api_key_buraya
 HONEYPOT_TI_GREYNOISE_KEY=greynoise_api_key_buraya
 ```
 
+## ✅ CI
+
+Her push ve PR'da `.github/workflows/ci.yml` çalışır:
+- **Backend:** gofmt, `go mod tidy` temizliği, `go vet` ve `go test -race`.
+- **govulncheck:** Go 1.26'nın son yamasıyla bağımlılık ve standart kütüphane açıklarını tarar. SSH honeypot'u `x/crypto/ssh` kullandığı için bu adım önemli.
+- **Frontend:** `npm ci`, testler, build ve `npm audit` (production bağımlılıkları, high ve üstü).
+- **Yapılandırma:** iki compose dosyasının geçerliliği, kabuk betiklerinin sözdizimi ve shellcheck (yalnızca hatalar).
+- **İmajlar:** backend, frontend ve sandbox imajlarının build'i (push yok).
+
 ## ⚠️ Güvenlik Sınırı
 
 Bu proje **yalnızca savunma ve analiz amaçlı lab kullanımı** içindir. Sistemin tasarımı gerçek ağlarda bir sızma denemesi (exploit execution) barındırmaz. Kurulumu yaparken zayıf veya varsayılan şifreleri internete açık ortamlarda kullanmaktan kaçının.

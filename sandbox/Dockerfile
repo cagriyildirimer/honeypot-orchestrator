@@ -3,7 +3,7 @@
 # hostname (set per session by the broker), same kernel strings, same bait
 # files (copied in per session). Containers from this image run with no
 # network, no capabilities and tight limits, and are deleted after use.
-FROM golang:1.25-alpine AS init
+FROM golang:1.26-alpine AS init
 WORKDIR /src
 COPY init.go .
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /init init.go

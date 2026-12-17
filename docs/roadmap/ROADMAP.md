@@ -19,7 +19,7 @@ Hedef: hem iç ağ hem internet, en inandırıcı hali; bot toplamak değil, ger
 Faz 3'teki bot odaklı işler (Mirai akışı vb.) yalnızca sınıflandırma için gerektiği kadar yapılacak.
 
 ## Genel durum
-- build / vet / `test -race` temiz, 40 test geçiyor ama kapsam düşük (web %3, parser'lar %0). 17 dosya gofmt'siz. CI yok.
+- build / vet / `test -race` temiz, 40 test geçiyor ama kapsam düşük (web %3, parser'lar %0). 17 dosya gofmt'siz. CI yok. (Güncel: gofmt temiz, CI `.github/workflows/ci.yml` ile kuruldu.)
 - Önceki SSRF / FTP bounce / XFF düzeltmeleri atlatma testlerinden büyük ölçüde geçti (Murat).
 - Asıl riskler: (1) panelin varsayılan şifre ve TLS olmadan açık olması, (2) decoy ile panel/DB'nin aynı güven alanında bulunması, (3) yoğun trafikte kaynak tükenmesi ve parser panikleri, (4) bot trafiğinin önemli kısmının yakalanmaması.
 

@@ -1,5 +1,15 @@
 # Honeypot Orchestrator - Memory & Next Steps
 
+## 2026-12-17 — CI
+
+- `.github/workflows/ci.yml` içindeki job'lar: backend (gofmt, tidy, vet, race), govulncheck, frontend (ci, test, build, audit), config (compose config, bash -n, shellcheck -S error), images (3 imaj build).
+- Workflow ayarları: Go `1.26.x` + check-latest; `permissions: contents read`; checkout'ta `persist-credentials: false`.
+- govulncheck ilk çalışmada gerçek açık buldu:
+  - `x/crypto/ssh` içinde kanal deadlock DoS'u (GO-2026-6354/6355) ve source-address açığı; `x/text` içinde sonsuz döngü ve panic.
+  - Düzeltme: x/crypto v0.62.0, x/text v0.45.0. Bu sürümler Go 1.26 istediği için go.mod `go 1.26.0` oldu, Dockerfile'lar `golang:1.26-alpine`'e geçti.
+  - Go 1.26.12 ile tarama temiz.
+- Yerelde tüm adımlar geçti. Doğrulanamayanlar: shellcheck yerelde yok; workflow GitHub'da henüz hiç çalışmadı (push kullanıcıda).
+
 ## 2026-12-17 — Telnet → sandbox
 
 - `runSandbox(sandboxTarget)` artık taşıma katmanından bağımsız: in/out/errOut, finish, cmdEvent alanlarını alıyor. SSH `sshSandboxTarget` ile, Telnet `TelnetHoneypot.runSandbox` ile bağlanıyor.
