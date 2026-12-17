@@ -9,7 +9,7 @@ Hedef: hem iç ağ hem internet, en inandırıcı hali; bot toplamak değil, ger
 | Adım | İçerik | Durum |
 |---|---|---|
 | A | Oturum ve saldırgan modeli: `session_id`, HASSH, saldırgan/oturum API'leri | Tamam |
-| B | SSH/Telnet TTY kaydı ve tekrar oynatma (zamanlamalı, silinen tuşlar dahil) | |
+| B | SSH/Telnet TTY kaydı ve tekrar oynatma (zamanlamalı, silinen tuşlar dahil) | Tamam |
 | C | Saldırgan sayfası ve zaman çizelgesi (MITRE etiketli) | |
 | D | Bot/insan sınıflandırması, dashboard'da varsayılan "gerçek saldırılar" görünümü | |
 | E | Yem (breadcrumb) tabanlı giriş kapısı; persona tutarlılığı (sabit NTLM challenge, "2. denemede her parola", `help` izleri) | |

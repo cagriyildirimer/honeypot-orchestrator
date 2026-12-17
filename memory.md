@@ -1,5 +1,13 @@
 # Honeypot Orchestrator - Memory & Next Steps
 
+## 2026-12-17 — B adımı (TTY kaydı ve oynatma)
+
+- SSH shell/exec ve Telnet oturumları asciicast v2 olarak `tty_recordings` tablosuna (gzip, oturum başına ≤1 MiB) kaydediliyor; tuş vuruşları, silinen tuşlar ve pencere boyutu dahil.
+- SSH artık `exec` isteklerini de çalıştırıyor (`ssh host "cmd"`), `mode: exec` ile loglanıyor.
+- API: `/api/sessions/{id}/tty` (JSON) ve `?download=N` (.cast). Panel: olay çekmecesinde "Replay session" → terminal oynatıcı + tuş vuruşları + adımlar.
+- `/api/overview` ve analyze olayları artık `session_id` taşıyor. `vite.config.js` proxy hedefi `VITE_API_TARGET` ile değiştirilebilir.
+- Sıradaki: C (saldırgan sayfası).
+
 ## 2026-12-17 — Yön değişikliği ve A adımı (oturum/saldırgan modeli)
 
 - Ürün hedefi: iç ağ + internet, bot değil gerçek saldırgan, saldırganı komut düzeyinde adım adım takip. Yeni sıra `docs/roadmap/ROADMAP.md` başında (A–G).
