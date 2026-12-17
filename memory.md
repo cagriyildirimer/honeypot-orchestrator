@@ -1,5 +1,10 @@
 # Honeypot Orchestrator - Memory & Next Steps
 
+## 2026-12-17 — SIEM "alerts" kapsamı
+
+- Liste `siem.IsAlert` içinde. Eklenenler: telnet/ftp komutları, winrm, mssql girişleri, ftp bounce, captured_payload, breadcrumb_*, sandbox_* ve egress_blocked.
+- Bağlantı gürültüsü ve protokol el sıkışmaları hâlâ dışarıda. Yeni olay tipi eklerken buraya da bakılmalı.
+
 ## 2026-12-17 — Egress filtresi ve payload kotası (Faz 2'nin kalanı)
 
 - Yeni rol `HONEYPOT_ROLE=firewall` (`internal/firewall`), compose'da `honeypot-firewall`:
