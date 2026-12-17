@@ -1,11 +1,27 @@
 # Honeypot Orchestrator - Memory & Next Steps
 
+## 2026-12-17 — Dalga 1 commit'lendi
+
+- Değişiklik seti 6 commit'e bölündü (db, services, gofmt, deploy, frontend, docs); ara commit'lerin her biri tek başına derleniyor.
+- Aşağıdaki listede tamamlanan maddeler işaretlendi. Açık kalan: 2.1 (ölü `HTTPProfile`) ve 4.x özellik fikirleri.
+- Not: `config.DB` / `SIEM` / `SecretKey` ayarları tanımlı ama `main.go`'da henüz `ConnectWithOptions`'a bağlanmadı.
+
+## 2026-12-09 — Dalga 1 kapanış doğrulaması
+
+- Yeni dalga başlatılmadı; mevcut `fix/audit-hardening` değişiklik seti kapatılmaya devam edildi.
+- Go kaynakları `gofmt` ile biçimlendirildi; `go vet ./...` ve `go test -race ./...` geçti.
+- Frontend güvenlik testleri `npm test` komutuna bağlandı; 16 test geçti ve Vite üretim derlemesi doğrulandı.
+- Vite 8.4.2 ve güncel React eklentisine geçildi; kilit dosyası üretildi ve `npm audit` sonucu 0 açık.
+- Standart ve LAN Compose dosyaları zorunlu sırlar için geçici doğrulama değerleriyle başarıyla ayrıştırıldı.
+- `honeypot-web`, `honeypot-ti` ve `frontend` Compose imajları gerçek Docker derlemesinde başarıyla üretildi.
+- README'deki eski FastAPI/mikroservis ve `admin123` anlatımı güncel Go daemon'ı ve zorunlu ilk kurulum akışıyla düzeltildi.
+
 ### 📋 To-Do & Next Steps
 
 ### 🔍 Kapsamlı Kod Tabanı Denetim Raporu & Yapılacaklar Listesi (Full Exhaustive Audit & Actionable Tasks)
 
 #### **1. 🚨 Hatalar ve Performans/Kararlılık Riskleri (Bugs & Critical Fixes)**
-- [ ] **1.1. PostgreSQL `events` Tablosu İndeks Eksikliği (Database Query Bottleneck):**
+- [x] **1.1. PostgreSQL `events` Tablosu İndeks Eksikliği (Database Query Bottleneck):** ✅ (migrate.go)
   - **Dosya:** [database.go](file:///c:/Users/BERN/honeypot-orchestrator/backend/internal/database/database.go)
   - **Açıklama:** `events` tablosunda `timestamp`, `src_ip`, `service`, `event_type` sütunlarında veritabanı indeksleri bulunmuyor. Yoğun trafikte Dashboard, Timeline, Analyze ve Logs sorguları `Seq Scan` yaparak veritabanını ve Web API'yi yavaşlatıyor.
   - **Yapılacak:** `initSchema` fonksiyonu içerisine şu SQL indekslerini eklemek:
@@ -14,27 +30,27 @@
     - `CREATE INDEX IF NOT EXISTS idx_events_service ON events(service);`
     - `CREATE INDEX IF NOT EXISTS idx_events_event_type ON events(event_type);`
 
-- [ ] **1.2. PostgreSQL Bağlantı Havuzu (`pgxpool`) Konfigürasyonu (Connection Exhaustion):**
+- [x] **1.2. PostgreSQL Bağlantı Havuzu (`pgxpool`) Konfigürasyonu (Connection Exhaustion):** ✅ (ayrı ingest/API havuzu, config.DB)
   - **Dosya:** [database.go](file:///c:/Users/BERN/honeypot-orchestrator/backend/internal/database/database.go)
   - **Açıklama:** `Connect` fonksiyonunda `pgxpool.ParseConfig` sonrasında havuz sınırları (`MaxConns`, `MinConns`, `MaxConnIdleTime`) ayarlanmamış. Yoğun saldırıda varsayılan bağlantı limiti dolması durumunda sorgular kilitleniyor.
   - **Yapılacak:** `config.MaxConns = 50`, `config.MinConns = 5`, `config.MaxConnIdleTime = 30 * time.Minute` değerlerini atamak.
 
-- [ ] **1.3. Zamanı Geçmiş Oturumların Temizlenmemesi (Session Leak & DB Bloat):**
+- [x] **1.3. Zamanı Geçmiş Oturumların Temizlenmemesi (Session Leak & DB Bloat):** ✅ (server.go saatlik temizlik)
   - **Dosya:** [database.go](file:///c:/Users/BERN/honeypot-orchestrator/backend/internal/database/database.go) & [server.go](file:///c:/Users/BERN/honeypot-orchestrator/backend/internal/web/server.go)
   - **Açıklama:** `CleanupExpiredSessions` fonksiyonu `database.go` içerisinde mevcut ancak hiçbir yerel zamanlayıcı (ticker/cron) tarafından çalıştırılmıyor. Oturumlar veritabanında birikiyor.
   - **Yapılacak:** `server.go` veya `main.go` başlatılırken her 1 saatte bir `CleanupExpiredSessions(ctx)` çalıştıran arka plan goroutine'i başlatmak.
 
-- [ ] **1.4. FTP PASV Modu Veri Soketi Sızıntısı (FTP Passive Mode Socket Leak):**
+- [x] **1.4. FTP PASV Modu Veri Soketi Sızıntısı (FTP Passive Mode Socket Leak):** ✅ (ftp.go deadline + Close)
   - **Dosya:** [ftp.go](file:///c:/Users/BERN/honeypot-orchestrator/backend/internal/services/tcp/ftp.go#L291-L308)
   - **Açıklama:** İstemci `PASV` komutu gönderdiğinde yeni bir TCP dinleyicisi (`dataListener`) açılıyor. İstemci `PASV` dedikten sonra bağlantıyı kapatırsa veya hiç `LIST`/`RETR`/`STOR` atmadan ayrılırsa `dataListener` açık kalıyor ve port sızıntısı oluşuyor.
   - **Yapılacak:** `PASV` ile açılan `dataListener` için 30 saniyelik bir `SetReadDeadline` / `Accept` zamanaşımı koruması koymak ve istemci ayrıldığında `dataListener.Close()` çağrısını garantiye almak.
 
-- [ ] **1.5. HTTP Header Exploit & Payload Ayrıştırma Eksikliği (Header Exploits Missed):**
+- [x] **1.5. HTTP Header Exploit & Payload Ayrıştırma Eksikliği (Header Exploits Missed):** ✅ (http.go tüm başlıklar taranıyor)
   - **Dosya:** [http.go](file:///c:/Users/BERN/honeypot-orchestrator/backend/internal/services/tcp/http.go#L370-L425)
   - **Açıklama:** HTTP exploit parser sadece URL path, body ve `User-Agent` kontrolü yapıyor. `Referer`, `X-Api-Version`, `X-Forwarded-For` gibi başlıklara gömülü Log4j (`${jndi:...}`) veya Spring4Shell exploitlerini kaçırabiliyor.
   - **Yapılacak:** `http.go` içerisindeki payload parser'a tüm HTTP başlıklarını (`headers` haritası) tarayan genel döngüyü dahil etmek.
 
-- [ ] **1.6. Threat Intel `AbuseScore` Tip Esnekliği (Abuse Score Type Consistency):**
+- [x] **1.6. Threat Intel `AbuseScore` Tip Esnekliği (Abuse Score Type Consistency):** ✅ (AbuseScore *int)
   - **Dosya:** [ti.go](file:///c:/Users/BERN/honeypot-orchestrator/backend/internal/ti/ti.go#L26) & [enricher.go](file:///c:/Users/BERN/honeypot-orchestrator/backend/internal/ti/enricher.go)
   - **Açıklama:** `EnrichedAttacker.AbuseScore` alanı `interface{}` tutulduğu için JSON veya frontend tarafında tip uyumsuzluklarına yol açma potansiyeli taşıyor.
   - **Yapılacak:** `AbuseScore` alanını her durumda tam `int` (0-100) döndürecek şekilde tipikleştirip frontend ile %100 tip uyumlu yapmak.
@@ -47,7 +63,7 @@
   - **Açıklama:** HTTP servisi doğrudan gelişmiş FortiGate SSL-VPN emülasyonuna geçtiği için `profiles.go` içindeki `HTTPProfile` yapısı (`TemplateName`, `BodyHTML`, `Title`, `ServerHeader`) ölü durumdadır.
   - **Yapılacak:** `profiles.go` içindeki gereksiz `HTTPProfile` alanlarını temizlemek.
 
-- [ ] **2.2. SSH ve Telnet İçerisindeki %90 Kod Tekrarı (DRY Refactoring):**
+- [x] **2.2. SSH ve Telnet İçerisindeki %90 Kod Tekrarı (DRY Refactoring):** ✅ (mock_shell.go)
   - **Dosyalar:** [ssh.go](file:///c:/Users/BERN/honeypot-orchestrator/backend/internal/services/tcp/ssh.go) ve [telnet.go](file:///c:/Users/BERN/honeypot-orchestrator/backend/internal/services/tcp/telnet.go)
   - **Açıklama:** `executeMockCommand` (`whoami`, `cd`, `ls`, `cat`, `cat`, `ipconfig`, `systeminfo`, `wget`, `curl`), `resolveWindowsPath`, `resolveLinuxPath` ve `getMockFileContent` fonksiyonları her iki dosyada birebir aynı kodlar olarak kopyalanmıştır.
   - **Yapılacak:** Ortak bir `mock_shell.go` modülü oluşturup SSH ve Telnet servislerini bu ortak mock shell üzerinden çalıştırmak.
@@ -55,12 +71,12 @@
 ---
 
 #### **3. 🛡️ Eksik Korumalar ve Dayanıklılık (Robustness & Security)**
-- [ ] **3.1. Zararlı Dosya İndirme Boyut Sınırı (Malware Size Cap):**
+- [x] **3.1. Zararlı Dosya İndirme Boyut Sınırı (Malware Size Cap):** ✅ (wget/curl artık gerçek indirme yapmıyor (SSRF fix))
   - **Dosyalar:** [ssh.go](file:///c:/Users/BERN/honeypot-orchestrator/backend/internal/services/tcp/ssh.go#L440-L460) ve [telnet.go](file:///c:/Users/BERN/honeypot-orchestrator/backend/internal/services/tcp/telnet.go#L370-L390)
   - **Açıklama:** `wget` / `curl` simülasyonlarında dış URL'den indirilen dosyalar için maks dosya boyutu sınırı konulmamıştır. Saldırgan çok büyük dosya indirterek sunucunun belleğini tüketebilir.
   - **Yapılacak:** `io.LimitReader(resp.Body, 20*1024*1024)` ile maksimum 20 MB indirme sınırı koymak.
 
-- [ ] **3.2. Yönetici İşlem Günlüğü Tablosu (Audit Logging):**
+- [x] **3.2. Yönetici İşlem Günlüğü Tablosu (Audit Logging):** ✅ (audit_logs tablosu)
   - **Dosyalar:** [database.go](file:///c:/Users/BERN/honeypot-orchestrator/backend/internal/database/database.go) ve [management_handlers.go](file:///c:/Users/BERN/honeypot-orchestrator/backend/internal/web/management_handlers.go)
   - **Açıklama:** Yönetim panelinde profil değiştirme, IP engelleme/kaldırma ve kullanıcı/şifre güncellemelerini takip eden bir audit log tablosu eksik.
   - **Yapılacak:** `audit_logs` tablosu ekleyip yetkili admin işlemlerini bu tabloya kaydetmek.
