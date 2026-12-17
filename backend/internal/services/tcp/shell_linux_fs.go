@@ -6,6 +6,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"honeypot-orchestrator/backend/internal/services"
 )
 
 // linuxPersona is what the emulated Ubuntu host claims to be. Every command
@@ -61,11 +63,18 @@ var (
 func linuxBaseFS(p linuxPersona) vfsBase {
 	linuxBaseMu.Lock()
 	defer linuxBaseMu.Unlock()
-	if b, ok := linuxBaseCache[p.Hostname]; ok {
+	// The planted credentials are part of the tree, so the cache key
+	// includes them (the policy is installed at startup, after init).
+	key := p.Hostname
+	for _, bc := range services.Credentials().Breadcrumbs() {
+		key += "|" + bc.Password
+	}
+	if b, ok := linuxBaseCache[key]; ok {
 		return b
 	}
 	b := buildLinuxBaseFS(p)
-	linuxBaseCache[p.Hostname] = b
+	plantBreadcrumbs(b, p)
+	linuxBaseCache[key] = b
 	return b
 }
 
@@ -118,7 +127,6 @@ func buildLinuxBaseFS(p linuxPersona) vfsBase {
 	b.file("/root/.bashrc", 0644, "root", linuxBashrc)
 	b.file("/root/.profile", 0644, "root", "# ~/.profile: executed by Bourne-compatible login shells.\n\nif [ \"$BASH\" ]; then\n  if [ -f ~/.bashrc ]; then\n    . ~/.bashrc\n  fi\nfi\n\nmesg n 2> /dev/null || true\n")
 	b.file("/root/.ssh/authorized_keys", 0600, "root", "")
-	b.file("/root/.bash_history", 0600, "root", "apt update\napt upgrade -y\nsystemctl status nginx\nvim /etc/nginx/sites-available/default\nsystemctl reload nginx\ndf -h\nexit\n")
 	b.file("/home/ubuntu/.bashrc", 0644, "ubuntu", linuxBashrc)
 	b.file("/home/ubuntu/.profile", 0644, "ubuntu", "# ~/.profile: executed by the command interpreter for login shells.\n")
 	b.file("/home/ubuntu/.ssh/authorized_keys", 0600, "ubuntu", "")
@@ -135,6 +143,51 @@ func buildLinuxBaseFS(p linuxPersona) vfsBase {
 	b.file("/proc/mounts", 0444, "root", "sysfs /sys sysfs rw,nosuid,nodev,noexec,relatime 0 0\nproc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\n/dev/sda2 / ext4 rw,relatime 0 0\ntmpfs /run tmpfs rw,nosuid,nodev,noexec,relatime,size=400544k,mode=755 0 0\n")
 	b.file("/dev/null", 0666, "root", "")
 	return b.tree
+}
+
+// plantBreadcrumbs writes the bait that carries the planted credentials:
+// shell history pointing at the app server, the web app's .env and an
+// admin's notes. Reading them is ordinary recon; reusing what is in them
+// shows up as breadcrumb_used on whichever decoy it is tried against.
+func plantBreadcrumbs(tree vfsBase, p linuxPersona) {
+	b := &vfsBuilder{tree: tree, mtime: p.Built}
+	cred := func(user string) services.Breadcrumb {
+		bc, _ := services.Credentials().Breadcrumb(user)
+		return bc
+	}
+	deploy, backup, dba := cred("deploy"), cred("svc_backup"), cred("dbadmin")
+	b.file("/root/.bash_history", 0600, "root", fmt.Sprintf(`apt update
+apt upgrade -y
+systemctl status nginx
+vim /etc/nginx/sites-available/default
+systemctl reload nginx
+df -h
+sshpass -p '%s' ssh %s@%s
+scp /var/backups/www-$(date +%%F).tar.gz %s@%s:/srv/backups/
+cat /var/www/html/.env
+mysql -h %s -u %s -p
+exit
+`, deploy.Password, deploy.Username, deploy.Host, deploy.Username, deploy.Host, dba.Host, dba.Username))
+	b.file("/var/www/html/.env", 0640, "www-data", fmt.Sprintf(`APP_NAME=intranet
+APP_ENV=production
+APP_DEBUG=false
+APP_URL=http://%s
+
+DB_CONNECTION=mysql
+DB_HOST=%s
+DB_PORT=3306
+DB_DATABASE=intranet
+DB_USERNAME=%s
+DB_PASSWORD=%s
+
+BACKUP_SSH_HOST=%s
+`, p.Hostname, dba.Host, backup.Username, backup.Password, backup.Host))
+	b.file("/home/ubuntu/notes.txt", 0600, "ubuntu", fmt.Sprintf(`db server %s
+  admin: %s / %s
+  (rotate after migration!)
+
+app server %s - deploy user, key auth broken, password in root history
+`, dba.Host, dba.Username, dba.Password, deploy.Host))
 }
 
 func linuxCPUInfo(n int) string {
@@ -166,6 +219,9 @@ syslog:x:104:111::/home/syslog:/usr/sbin/nologin
 _apt:x:105:65534::/nonexistent:/usr/sbin/nologin
 sshd:x:110:65534::/run/sshd:/usr/sbin/nologin
 ubuntu:x:1000:1000:Ubuntu:/home/ubuntu:/bin/bash
+deploy:x:1001:1001:,,,:/home/deploy:/bin/bash
+dbadmin:x:1002:1002:,,,:/home/dbadmin:/bin/bash
+svc_backup:x:998:998::/var/backups:/bin/bash
 `
 
 const linuxGroup = `root:x:0:
@@ -181,6 +237,9 @@ users:x:100:
 nogroup:x:65534:
 syslog:x:111:
 ubuntu:x:1000:
+deploy:x:1001:
+dbadmin:x:1002:
+svc_backup:x:998:
 `
 
 const linuxShadow = `root:$6$Wq5ZvK2m$J0c8yQ8rWmHqzQ3l2W9n2b1o7R4Nn0vB2sC5iKpXo3m1T9cE7fZy6uLhGdA8wS0qVxJ4rN2pY5tK1eH3oU6:19650:0:99999:7:::

@@ -30,8 +30,6 @@ type SSHHoneypot struct {
 	baseService    *services.BaseTCPService
 	profile        services.ProfileHolder
 	config         *ssh.ServerConfig
-	attempts       map[string]int
-	attemptsMu     sync.Mutex
 	virtualFiles   map[string]map[string][]byte // maps srcIP -> (filename -> content)
 	virtualFilesMu sync.Mutex
 }
@@ -45,7 +43,6 @@ func NewSSHHoneypot(
 	initialProfile *profiles.HoneypotProfile,
 ) *SSHHoneypot {
 	s := &SSHHoneypot{
-		attempts:     make(map[string]int),
 		virtualFiles: make(map[string]map[string][]byte),
 	}
 	s.profile.Store(initialProfile)
@@ -110,28 +107,8 @@ func (s *SSHHoneypot) Start(ctx context.Context) error {
 			srcIP, srcPortStr, _ := net.SplitHostPort(conn.RemoteAddr().String())
 			var srcPort int
 			fmt.Sscanf(srcPortStr, "%d", &srcPort)
-			s.attemptsMu.Lock()
-			s.attempts[srcIP]++
-			count := s.attempts[srcIP]
-			s.attemptsMu.Unlock()
-
 			passStr := string(password)
-			// Allow authentication on 2nd attempt if non-empty
-			accepted := count >= 2 && len(strings.TrimSpace(conn.User())) > 0 && len(strings.TrimSpace(passStr)) > 0
-			outcome := "Access Denied"
-			if accepted {
-				outcome = "Accepted"
-			}
-			s.baseService.LogEvent("login_attempt", map[string]interface{}{
-				"src_ip":   srcIP,
-				"src_port": srcPort,
-				"profile":  s.profile.Load().Name,
-				"username": conn.User(),
-				"password": passStr,
-				"accepted": accepted,
-				"summary":  fmt.Sprintf("SSH Login attempted for username='%s' password='%s' (%s)", conn.User(), passStr, outcome),
-			})
-
+			accepted := checkLogin(s.baseService, "SSH", s.profile.Load().Name, srcIP, srcPort, conn.User(), passStr).Accepted
 			if accepted {
 				// The accepted password is carried to login_success.
 				return &ssh.Permissions{Extensions: map[string]string{"password": passStr}}, nil

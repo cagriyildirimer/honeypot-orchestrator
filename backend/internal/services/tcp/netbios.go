@@ -137,10 +137,7 @@ func (n *NetBIOSHoneypot) handleClient(ctx context.Context, conn net.Conn) error
 		// NBSS framing header has already been consumed above.
 		smb1Request, err := parseSMB1Header(payload)
 		if err == nil {
-			challenge, _ := hexToBytes(prof.SMB.NtlmChallenge)
-			if len(challenge) == 0 {
-				challenge = []byte{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88}
-			}
+			challenge := newNTLMChallenge()
 			smbResp := buildSMB1NegotiateResponse(
 				smb1Request.multiplexID,
 				smb1Request.processID,

@@ -1,6 +1,7 @@
 package tcp
 
 import (
+	"honeypot-orchestrator/backend/internal/services"
 	"strings"
 	"testing"
 )
@@ -70,7 +71,7 @@ func TestShellRedirectsAndPipes(t *testing.T) {
 	if out := run(sh, "cat /root/.ssh/authorized_keys"); out != "ssh-rsa AAAA key\n" {
 		t.Fatalf("append: %q", out)
 	}
-	if out := run(sh, "cat /etc/passwd | grep -c bash"); out != "2\n" {
+	if out := run(sh, "cat /etc/passwd | grep -c bash"); out != "5\n" {
 		t.Fatalf("pipe: %q", out)
 	}
 	if out := run(sh, "cat /nope 2>/dev/null; echo $?"); out != "1\n" {
@@ -205,5 +206,31 @@ func TestShellOutputOrderAndSubstitutionStderr(t *testing.T) {
 	o, e := sh.RunSplit("echo out; ls /nope")
 	if string(o) != "out\n" || !strings.Contains(string(e), "cannot access") {
 		t.Fatalf("split: %q %q", o, e)
+	}
+}
+
+func TestShellBreadcrumbs(t *testing.T) {
+	services.SetCredentials(services.NewCredentialPolicy("test-seed", true, services.DefaultWeakCredentials))
+	sh, events := newTestShell(t, "root")
+	deploy, _ := services.Credentials().Breadcrumb("deploy")
+	if out := run(sh, "cat ~/.bash_history | grep sshpass"); !strings.Contains(out, deploy.Password) {
+		t.Fatalf("history lacks bait: %q", out)
+	}
+	run(sh, "cat ~/.bash_history; grep DB_ /var/www/html/.env")
+	reads := 0
+	for _, e := range *events {
+		if e["event_type"] == "breadcrumb_read" {
+			reads++
+		}
+	}
+	if reads != 2 {
+		t.Fatalf("want one read event per bait file, got %d: %v", reads, *events)
+	}
+}
+
+func TestShellBaitAccountIdentity(t *testing.T) {
+	sh, _ := newTestShell(t, "deploy")
+	if out := run(sh, "id; pwd; grep ^deploy: /etc/passwd | cut -d: -f6"); out != "uid=1001(deploy) gid=1001(deploy) groups=1001(deploy)\n/home/deploy\n/home/deploy\n" {
+		t.Fatalf("deploy identity: %q", out)
 	}
 }

@@ -3,7 +3,10 @@ package tcp
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"net"
@@ -94,10 +97,7 @@ func (s *SMBHoneypot) handleClient(ctx context.Context, conn net.Conn) error {
 				"summary":  "SMB1 negotiate request captured.",
 			})
 
-			challenge, _ := hexToBytes(prof.SMB.NtlmChallenge)
-			if len(challenge) == 0 {
-				challenge = []byte{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88}
-			}
+			challenge := newNTLMChallenge()
 
 			smbResp := buildSMB1NegotiateResponse(
 				smb1Request.multiplexID,
@@ -173,13 +173,13 @@ func (s *SMBHoneypot) handleClient(ctx context.Context, conn net.Conn) error {
 		"src_port":           srcPort,
 		"dialects":           strings.Join(clientDialects, ", "),
 		"dialect_negotiated": "SMB 3.1.1",
-		"server_guid":        prof.SMB.ServerGUID,
+		"server_guid":        hex.EncodeToString(smbServerGUID(prof.SMB.Hostname)),
 		"signing_policy":     signingPolicyStr,
 		"native_os":          prof.SMB.NativeOS,
 		"summary":            "SMB2 negotiate request captured.",
 	})
 
-	serverGuidBytes, _ := hexToBytes(prof.SMB.ServerGUID)
+	serverGuidBytes := smbServerGUID(prof.SMB.Hostname)
 	if len(serverGuidBytes) == 0 {
 		serverGuidBytes = make([]byte, 16)
 	}
@@ -206,20 +206,19 @@ func (s *SMBHoneypot) handleClient(ctx context.Context, conn net.Conn) error {
 	}
 
 	ntlmNegotiate := extractSessionSetupSecurityBlob(sessionSetupPacket)
+	// A fresh server challenge per handshake, as Windows and Samba do; a
+	// fixed one is a well-known honeypot fingerprint. It is logged so the
+	// captured NetNTLM response can be matched to it.
+	challenge := newNTLMChallenge()
 	s.baseService.LogEvent("smb_session_setup", map[string]interface{}{
 		"src_ip":            srcIP,
 		"src_port":          srcPort,
 		"ntlm_message_type": ntlmMessageType(ntlmNegotiate),
-		"ntlm_challenge":    prof.SMB.NtlmChallenge,
+		"ntlm_challenge":    hex.EncodeToString(challenge),
 		"native_os":         prof.SMB.NativeOS,
 		"signing_policy":    signingPolicyStr,
 		"summary":           "SMB session setup negotiate captured.",
 	})
-
-	challenge, _ := hexToBytes(prof.SMB.NtlmChallenge)
-	if len(challenge) == 0 {
-		challenge = []byte{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88}
-	}
 
 	challengeResp := buildSmb2SessionSetupChallenge(
 		sessionSetupRequest.messageID,
@@ -1015,4 +1014,23 @@ func init() {
 
 func (s *SMBHoneypot) PortNameHost() string {
 	return s.baseService.PortNameHost()
+}
+
+// newNTLMChallenge returns a random 8-byte NTLM server challenge.
+func newNTLMChallenge() []byte {
+	c := make([]byte, 8)
+	if _, err := rand.Read(c); err != nil {
+		binary.LittleEndian.PutUint64(c, uint64(time.Now().UnixNano()))
+	}
+	return c
+}
+
+// smbServerGUID is a stable, random-looking GUID per host name (the old
+// profile constants such as 112233... are easy to fingerprint).
+func smbServerGUID(hostname string) []byte {
+	sum := sha256.Sum256([]byte("smb-server-guid:" + strings.ToLower(hostname)))
+	g := sum[:16]
+	g[7] = (g[7] & 0x0f) | 0x40 // version 4
+	g[8] = (g[8] & 0x3f) | 0x80 // RFC 4122 variant
+	return g
 }

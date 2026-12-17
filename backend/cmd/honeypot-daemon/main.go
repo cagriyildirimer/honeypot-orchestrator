@@ -60,6 +60,14 @@ func main() {
 	eventLogger := logger.NewEventLogger(db, 1000, siemForwarder)
 	defer eventLogger.Close()
 
+	// Breadcrumb passwords derive from a seed kept in the database, so bait
+	// planted in the decoys keeps matching across restarts and nodes.
+	seed, err := db.EnsureSystemSetting(context.Background(), "breadcrumb_seed", services.NewBreadcrumbSeed())
+	if err != nil {
+		log.Fatalf("Failed to load breadcrumb seed: %v\n", err)
+	}
+	services.SetCredentials(services.PolicyFromEnv(seed))
+
 	// Initialize and start central Orchestrator
 	orch := services.NewOrchestrator(db, appCfg, eventLogger, defenseSys)
 	runCtx, runCancel := context.WithCancel(context.Background())

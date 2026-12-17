@@ -5332,3 +5332,5 @@ tr.attacker-interactive td:first-child { box-shadow: inset 3px 0 0 #f6ad55; }
 .attck-chip:hover { color: var(--text); border-color: var(--border-strong); }
 .attacker-timeline { max-height: 70vh; }
 .attacker-timeline .session-step { grid-template-columns: 170px 100px 170px minmax(0, 1fr); }
+.session-step.type-breadcrumb_used, .session-step.type-breadcrumb_read { box-shadow: inset 3px 0 0 #fc8181; }
+.session-step.type-breadcrumb_used .step-type, .session-step.type-breadcrumb_read .step-type { color: #fc8181; font-weight: 600; }

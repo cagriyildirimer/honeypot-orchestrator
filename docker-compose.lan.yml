@@ -60,6 +60,8 @@ services:
     environment:
       HONEYPOT_HOST: "0.0.0.0"
       HONEYPOT_PROFILE: "windows_server"
+      HONEYPOT_LOGIN_POLICY: "${HONEYPOT_LOGIN_POLICY:-weak}"
+      HONEYPOT_WEAK_CREDENTIALS: "${HONEYPOT_WEAK_CREDENTIALS:-}"
       HONEYPOT_WEB_ENABLED: "true"
       HONEYPOT_DECOYS_ENABLED: "false"
       HONEYPOT_TI_WORKER_ENABLED: "false"
@@ -117,6 +119,8 @@ services:
     environment:
       HONEYPOT_HOST: "0.0.0.0"
       HONEYPOT_PROFILE: "windows_server"
+      HONEYPOT_LOGIN_POLICY: "${HONEYPOT_LOGIN_POLICY:-weak}"
+      HONEYPOT_WEAK_CREDENTIALS: "${HONEYPOT_WEAK_CREDENTIALS:-}"
       HONEYPOT_WEB_ENABLED: "false"
       HONEYPOT_DECOYS_ENABLED: "true"
       HONEYPOT_TI_WORKER_ENABLED: "false"
@@ -171,6 +175,8 @@ services:
     environment:
       HONEYPOT_HOST: "0.0.0.0"
       HONEYPOT_PROFILE: "windows_server"
+      HONEYPOT_LOGIN_POLICY: "${HONEYPOT_LOGIN_POLICY:-weak}"
+      HONEYPOT_WEAK_CREDENTIALS: "${HONEYPOT_WEAK_CREDENTIALS:-}"
       HONEYPOT_WEB_ENABLED: "false"
       HONEYPOT_DECOYS_ENABLED: "false"
       HONEYPOT_TI_WORKER_ENABLED: "true"

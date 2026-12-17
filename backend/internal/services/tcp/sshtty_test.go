@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"errors"
+	"honeypot-orchestrator/backend/internal/services"
 	"io"
 	"strings"
 	"testing"
@@ -30,7 +31,7 @@ func startTestSSH(t *testing.T) (*SSHHoneypot, *logger.EventLogger, <-chan *data
 
 func dialTestSSH(t *testing.T, hp *SSHHoneypot) *ssh.Client {
 	t.Helper()
-	pw := []string{"123456", "toor"}
+	pw := []string{"123456", services.DefaultWeakCredentials["root"]}
 	i := 0
 	cfg := &ssh.ClientConfig{
 		User: "root",

@@ -68,3 +68,8 @@ test("technique lookup", () => {
   assert.equal(technique("T1110").tactic, "Credential Access");
   assert.equal(technique("T9999"), null);
 });
+
+test("breadcrumb events map to credential theft and lateral movement", () => {
+  assert.deepEqual(tagEvent({ event_type: "breadcrumb_read" }).map((t) => t.id), ["T1552.001"]);
+  assert.deepEqual(tagEvent({ event_type: "breadcrumb_used" }).map((t) => t.id).sort(), ["T1021", "T1078"]);
+});

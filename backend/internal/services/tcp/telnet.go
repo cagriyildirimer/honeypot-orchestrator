@@ -18,8 +18,6 @@ import (
 type TelnetHoneypot struct {
 	baseService    *services.BaseTCPService
 	profile        services.ProfileHolder
-	attempts       map[string]int
-	attemptsMu     sync.Mutex
 	virtualFiles   map[string]map[string][]byte // maps srcIP -> (filename -> content)
 	virtualFilesMu sync.Mutex
 }
@@ -33,7 +31,6 @@ func NewTelnetHoneypot(
 	initialProfile *profiles.HoneypotProfile,
 ) *TelnetHoneypot {
 	t := &TelnetHoneypot{
-		attempts:     make(map[string]int),
 		virtualFiles: make(map[string]map[string][]byte),
 	}
 	t.profile.Store(initialProfile)
@@ -118,57 +115,51 @@ func (t *TelnetHoneypot) handleClient(ctx context.Context, conn net.Conn) error 
 		return err
 	}
 
-	conn.SetReadDeadline(time.Now().Add(10 * time.Second))
-	usernameLine, err := readLimitedLine(reader, maxLineLen)
-	if err != nil {
-		return err
+	// Like login(1): three tries per connection, then the line drops.
+	loginPrompt := telnetProf.Banner
+	if i := strings.LastIndex(loginPrompt, "\n"); i >= 0 {
+		loginPrompt = loginPrompt[i+1:]
 	}
-	username := strings.TrimSpace(usernameLine)
+	for try := 0; try < 3; try++ {
+		if try > 0 {
+			conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+			if _, err := conn.Write([]byte(telnetProf.LoginFailedResponse + loginPrompt)); err != nil {
+				return err
+			}
+		}
+		conn.SetReadDeadline(time.Now().Add(60 * time.Second))
+		usernameLine, err := readLimitedLine(reader, maxLineLen)
+		if err != nil {
+			return err
+		}
+		username := strings.TrimSpace(usernameLine)
 
+		conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+		if _, err := conn.Write([]byte(telnetProf.PasswordPrompt)); err != nil {
+			return err
+		}
+		conn.SetReadDeadline(time.Now().Add(60 * time.Second))
+		passwordLine, err := readLimitedLine(reader, maxLineLen)
+		if err != nil {
+			return err
+		}
+		password := strings.TrimSpace(passwordLine)
+
+		if checkLogin(t.baseService, "Telnet", t.profile.Load().Name, srcIP, srcPort, username, password).Accepted {
+			t.baseService.LogEvent("login_success", map[string]interface{}{
+				"src_ip":   srcIP,
+				"src_port": srcPort,
+				"profile":  t.profile.Load().Name,
+				"username": username,
+				"password": password,
+				"summary":  fmt.Sprintf("Telnet Authentication succeeded for user '%s'", username),
+			})
+			t.runTelnetShell(conn, reader, username, srcIP, srcPort)
+			return nil
+		}
+	}
 	conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-	if _, err := conn.Write([]byte(telnetProf.PasswordPrompt)); err != nil {
-		return err
-	}
-
-	conn.SetReadDeadline(time.Now().Add(10 * time.Second))
-	passwordLine, err := readLimitedLine(reader, maxLineLen)
-	if err != nil {
-		return err
-	}
-	password := strings.TrimSpace(passwordLine)
-
-	t.attemptsMu.Lock()
-	t.attempts[srcIP]++
-	count := t.attempts[srcIP]
-	t.attemptsMu.Unlock()
-
-	t.baseService.LogEvent("login_attempt", map[string]interface{}{
-		"src_ip":   srcIP,
-		"src_port": srcPort,
-		"profile":  t.profile.Load().Name,
-		"username": username,
-		"password": password,
-		"summary":  fmt.Sprintf("Telnet login attempt for %s (attempt %d)", username, count),
-	})
-
-	if count >= 2 && len(strings.TrimSpace(username)) > 0 && len(strings.TrimSpace(password)) > 0 {
-		t.baseService.LogEvent("login_success", map[string]interface{}{
-			"src_ip":   srcIP,
-			"src_port": srcPort,
-			"profile":  t.profile.Load().Name,
-			"username": username,
-			"summary":  fmt.Sprintf("Telnet Authentication succeeded for user '%s'", username),
-		})
-
-		t.runTelnetShell(conn, reader, username, srcIP, srcPort)
-		return nil
-	}
-
-	conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-	if _, err := conn.Write([]byte(telnetProf.LoginFailedResponse)); err != nil {
-		return err
-	}
-
+	_, _ = conn.Write([]byte(telnetProf.LoginFailedResponse))
 	return nil
 }
 

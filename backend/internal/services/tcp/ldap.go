@@ -153,6 +153,7 @@ func (l *LDAPHoneypot) handlePacket(conn net.Conn, packet []byte, srcIP string, 
 			"password": password,
 			"summary":  fmt.Sprintf("LDAP bind attempt for %s", username),
 		})
+		noteBreadcrumb(l.baseService, "LDAP", "", srcIP, srcPort, ldapBindUser(username), password)
 
 		bindResp := buildBindResponsePayload()
 		resp := wrapLdapMessage(messageID, append([]byte{0x61}, append(berLength(len(bindResp)), bindResp...)...))

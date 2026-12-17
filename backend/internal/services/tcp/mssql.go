@@ -201,6 +201,7 @@ func (m *MSSQLHoneypot) handleClient(ctx context.Context, conn net.Conn) error {
 			"database_name":   databaseName,
 			"summary":         fmt.Sprintf("MSSQL failed login attempt for user '%s' (Host: %s)", username, clientHostname),
 		})
+		noteBreadcrumb(m.baseService, "MSSQL", "", srcIP, srcPort, username, password)
 
 		errResp := buildLoginErrorResponse(username, usesTds72)
 		_ = writeTdsPacket(conn, 0x04, errResp)

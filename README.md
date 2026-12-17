@@ -28,6 +28,15 @@ Orkestratör, uygulanan profile göre konteynerin ağ ad alanında (network name
 - **Dinamik Güvenlik Duvarı (iptables)**: Sadece açık olması gereken honeypot portlarına izin verilir. Diğer tüm bağlantılar ve ICMP/Ping provaları sessizce DROP edilerek açık olmayan portlar hakkında saldırgana bilgi verilmez.
 - **Sınırlama**: TCP seçenek sıralaması ve IP ID davranışı Linux çekirdeğinin varsayılanı olarak kalır; gelişmiş OS tespiti (ör. `nmap -O`) sistemi yine Linux olarak tanıyabilir.
 
+## 🔑 Giriş Politikası ve Yemler (Breadcrumbs)
+
+- Decoy'lar gerçek bir sunucu gibi davranır: aynı kimlik bilgisi her seferinde ve her serviste (SSH, Telnet, FTP) çalışır, diğerleri her seferinde reddedilir. Eski "ikinci denemede her şifre geçer" davranışı kaldırıldı; bu bilinen bir honeypot iziydi.
+- **Zayıf şifreler** (`HONEYPOT_LOGIN_POLICY=weak`, varsayılan): kısa ve bilinçli seçilmiş bir liste. Bot sözlüklerinin ilk sıralarındaki şifreler (`root/root`, `root/123456`) bu listede yok. `HONEYPOT_WEAK_CREDENTIALS="kullanıcı:şifre,..."` ile değiştirilebilir.
+- **Yemler**: shell geçmişi (`/root/.bash_history`), web uygulamasının `.env` dosyası, yönetici notları ve FTP'deki `backup.conf` içine tahmin edilemez kimlik bilgileri gömülür. Şifreler veritabanındaki bir tohumdan türetilir, yeniden başlatmada değişmez.
+  - Bir yem dosyasının okunması `breadcrumb_read` olayı üretir.
+  - Yemdeki kimlik bilgisinin herhangi bir serviste kullanılması `breadcrumb_used` olayı üretir. Bu, klavyenin başında bir insan olduğunun en güçlü işaretidir.
+- `HONEYPOT_LOGIN_POLICY=breadcrumb`: yalnızca yemdeki kimlik bilgileri giriş açar. Botlar hiç shell'e ulaşamaz; iç ağ için önerilir.
+
 ## 🚨 Güvenlik & Otomatik Engelleme (Defense)
 
 - **Otomatik IP Engelleme (varsayılan: kapalı)**: Honeypot'un amacı saldırganı gözlemlemek olduğu için otomatik ban varsayılan olarak kapalıdır; panelden (Blacklist sayfası) açılabilir. Açıkken yalnızca kimlik denemeleri (`login_attempt`, `credential_attempt`) ve FTP bounce denemeleri sayılır; bir kaynak `HONEYPOT_AUTOBAN_WINDOW` (varsayılan `10m`) içinde `HONEYPOT_AUTOBAN_THRESHOLD` (varsayılan `30`) olaya ulaşırsa `HONEYPOT_AUTOBAN_TTL` (varsayılan `24h`) süreyle engellenir. Port taramaları, UDP trafiği (sahte kaynak adresi kolay) ve login sonrası komutlar ban sebebi değildir. Elle eklenen engeller süresizdir.

@@ -45,11 +45,13 @@ type LinuxShell struct {
 	emit func(stdout, stderr []byte)
 	// subErr collects stderr of $(...) substitutions, which bash sends to
 	// the terminal rather than into the substituted value.
-	subErr  []byte
-	depth   int
-	budget  int
-	pid     int
-	started time.Time
+	subErr []byte
+	// baitRead remembers which bait files this session already read.
+	baitRead map[string]bool
+	depth    int
+	budget   int
+	pid      int
+	started  time.Time
 }
 
 const (
@@ -65,7 +67,9 @@ func NewLinuxShell(p linuxPersona, fs *VFS, user, srcIP string, srcPort int) *Li
 		user = "root"
 	}
 	home := "/root"
-	if user != "root" {
+	if user == "svc_backup" {
+		home = "/var/backups"
+	} else if user != "root" {
 		home = "/home/" + user
 		if _, ok := fs.Stat(home); !ok {
 			_ = fs.Mkdir(home, true, user)
@@ -798,7 +802,24 @@ func cmdID(sh *LinuxShell, _ []string, _ []byte) shResult {
 		return okOut("uid=0(root) gid=0(root) groups=0(root)\n")
 	}
 	u := sh.User
-	return okOut(fmt.Sprintf("uid=1000(%s) gid=1000(%s) groups=1000(%s),4(adm),24(cdrom),27(sudo),30(dip),46(plugdev),110(lxd)\n", u, u, u))
+	uid := sh.uid()
+	if u == "ubuntu" || uid == "1000" {
+		return okOut(fmt.Sprintf("uid=1000(%s) gid=1000(%s) groups=1000(%s),4(adm),24(cdrom),27(sudo),30(dip),46(plugdev),110(lxd)\n", u, u, u))
+	}
+	return okOut(fmt.Sprintf("uid=%s(%s) gid=%s(%s) groups=%s(%s)\n", uid, u, uid, u, uid, u))
+}
+
+// uid looks the user up in the virtual /etc/passwd (1000 if absent, as
+// for an account created at install time).
+func (sh *LinuxShell) uid() string {
+	data, _ := sh.FS.ReadFile("/etc/passwd")
+	for _, ln := range strings.Split(string(data), "\n") {
+		f := strings.Split(ln, ":")
+		if len(f) > 2 && f[0] == sh.User {
+			return f[2]
+		}
+	}
+	return "1000"
 }
 
 func cmdUname(sh *LinuxShell, a []string, _ []byte) shResult {
@@ -995,7 +1016,36 @@ func (sh *LinuxShell) readable(f string) ([]byte, error) {
 			return nil, errVFSDenied
 		}
 	}
-	return sh.FS.ReadFile(p)
+	data, err := sh.FS.ReadFile(p)
+	if err == nil && breadcrumbFiles[p] {
+		sh.noteBaitRead(p)
+	}
+	return data, err
+}
+
+// breadcrumbFiles hold planted credentials (see plantBreadcrumbs).
+var breadcrumbFiles = map[string]bool{
+	"/root/.bash_history":    true,
+	"/var/www/html/.env":     true,
+	"/home/ubuntu/notes.txt": true,
+}
+
+// noteBaitRead logs the first read of each bait file in a session.
+func (sh *LinuxShell) noteBaitRead(p string) {
+	if sh.baitRead == nil {
+		sh.baitRead = map[string]bool{}
+	}
+	if sh.baitRead[p] || sh.LogEvent == nil {
+		return
+	}
+	sh.baitRead[p] = true
+	f := map[string]interface{}{}
+	for k, v := range sh.BaseFields {
+		f[k] = v
+	}
+	f["filename"] = p
+	f["summary"] = fmt.Sprintf("Bait file %s read by '%s'", p, sh.User)
+	sh.LogEvent("breadcrumb_read", f)
 }
 
 func modeString(n vnode) string {

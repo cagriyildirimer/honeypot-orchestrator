@@ -181,7 +181,7 @@ function ThreatIntelFacts(props) {
 
 function stepLabel(evt) {
   if (evt.command) return evt.command;
-  if (evt.username != null || evt.password != null) {
+  if (evt.password != null) {
     return `${evt.username != null ? evt.username : ""} / ${evt.password != null ? evt.password : ""}`;
   }
   return evt.summary || "";

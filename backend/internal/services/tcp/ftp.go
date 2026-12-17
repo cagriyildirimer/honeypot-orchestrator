@@ -10,7 +10,6 @@ import (
 	"net"
 	"net/netip"
 	"strings"
-	"sync"
 	"time"
 
 	"honeypot-orchestrator/backend/internal/defense"
@@ -22,8 +21,6 @@ import (
 type FTPHoneypot struct {
 	baseService *services.BaseTCPService
 	profile     services.ProfileHolder
-	attempts    map[string]int
-	attemptsMu  sync.Mutex
 }
 
 func NewFTPHoneypot(
@@ -34,9 +31,7 @@ func NewFTPHoneypot(
 	ds *defense.DefenseSystem,
 	initialProfile *profiles.HoneypotProfile,
 ) *FTPHoneypot {
-	f := &FTPHoneypot{
-		attempts: make(map[string]int),
-	}
+	f := &FTPHoneypot{}
 	f.profile.Store(initialProfile)
 
 	f.baseService = services.NewBaseTCPService(name, host, port, el, ds, f.handleClient)
@@ -161,21 +156,7 @@ func (f *FTPHoneypot) handleClient(ctx context.Context, conn net.Conn) error {
 				return err
 			}
 		} else if command == "PASS" {
-			f.attemptsMu.Lock()
-			f.attempts[srcIP]++
-			count := f.attempts[srcIP]
-			f.attemptsMu.Unlock()
-
-			f.baseService.LogEvent("login_attempt", map[string]interface{}{
-				"src_ip":   srcIP,
-				"src_port": srcPort,
-				"profile":  prof.Name,
-				"username": username,
-				"password": argument,
-				"summary":  fmt.Sprintf("FTP login attempt for %s (attempt %d)", username, count),
-			})
-
-			if count >= 2 && len(strings.TrimSpace(username)) > 0 && len(strings.TrimSpace(argument)) > 0 {
+			if checkLogin(f.baseService, "FTP", prof.Name, srcIP, srcPort, username, argument).Accepted {
 				f.baseService.LogEvent("login_success", map[string]interface{}{
 					"src_ip":   srcIP,
 					"src_port": srcPort,
@@ -235,11 +216,8 @@ func (f *FTPHoneypot) handleClient(ctx context.Context, conn net.Conn) error {
 				_, _ = conn.Write([]byte("530 Please login with USER and PASS.\r\n"))
 				continue
 			}
-			argLower := strings.ToLower(argument)
-			if strings.HasSuffix(argLower, "notes.txt") {
-				_, _ = conn.Write([]byte("213 120\r\n"))
-			} else if strings.HasSuffix(argLower, "todo.txt") {
-				_, _ = conn.Write([]byte("213 150\r\n"))
+			if file, ok := ftpLookup(argument); ok {
+				_, _ = conn.Write([]byte(fmt.Sprintf("213 %d\r\n", len(file.content))))
 			} else {
 				_, _ = conn.Write([]byte("550 File not found.\r\n"))
 			}
@@ -248,9 +226,8 @@ func (f *FTPHoneypot) handleClient(ctx context.Context, conn net.Conn) error {
 				_, _ = conn.Write([]byte("530 Please login with USER and PASS.\r\n"))
 				continue
 			}
-			argLower := strings.ToLower(argument)
-			if strings.HasSuffix(argLower, "notes.txt") || strings.HasSuffix(argLower, "todo.txt") {
-				_, _ = conn.Write([]byte("213 20260714091500\r\n"))
+			if file, ok := ftpLookup(argument); ok {
+				_, _ = conn.Write([]byte("213 " + file.mtime.Format("20060102150405") + "\r\n"))
 			} else {
 				_, _ = conn.Write([]byte("550 File not found.\r\n"))
 			}
@@ -338,8 +315,7 @@ func (f *FTPHoneypot) handleClient(ctx context.Context, conn net.Conn) error {
 				continue
 			}
 
-			listContent := "-rw-r--r--   1 owner    group             120 Jul 14 09:15 notes.txt\r\n-rw-r--r--   1 owner    group             150 Jul 14 09:15 todo.txt\r\n"
-			_, _ = dataConn.Write([]byte(listContent))
+			_, _ = dataConn.Write([]byte(ftpListing()))
 			dataConn.Close()
 
 			if dataListener != nil {
@@ -362,15 +338,20 @@ func (f *FTPHoneypot) handleClient(ctx context.Context, conn net.Conn) error {
 				continue
 			}
 
-			argLower := strings.ToLower(argument)
-			var fileContent string
-			if strings.HasSuffix(argLower, "notes.txt") {
-				fileContent = "Tüm servis entegrasyonlarını tamamlayıp güvenlik duvarı kurallarını gözden geçirin.\r\n"
-			} else if strings.HasSuffix(argLower, "todo.txt") {
-				fileContent = "1. Web paneli şifrelerini değiştir\r\n2. SQL Server yedeklerini al\r\n3. Gereksiz portları kapat\r\n"
-			} else {
-				_, _ = conn.Write([]byte("550 File not found.\r\n"))
+			file, found := ftpLookup(argument)
+			if !found {
+				_, _ = conn.Write([]byte("550 Failed to open file.\r\n"))
 				continue
+			}
+			fileContent := file.content
+			if file.bait {
+				f.baseService.LogEvent("breadcrumb_read", map[string]interface{}{
+					"src_ip":   srcIP,
+					"src_port": srcPort,
+					"profile":  prof.Name,
+					"filename": file.name,
+					"summary":  fmt.Sprintf("Bait file '%s' downloaded over FTP", file.name),
+				})
 			}
 
 			_, _ = conn.Write([]byte(fmt.Sprintf("150 Opening ASCII mode data connection for %s.\r\n", argument)))

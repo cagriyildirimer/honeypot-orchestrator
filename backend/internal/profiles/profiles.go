@@ -36,9 +36,7 @@ type SMBProfile struct {
 	DNSDomain     string
 	NativeOS      string
 	NativeLanman  string
-	ServerGUID    string
 	SigningPolicy int
-	NtlmChallenge string
 }
 
 // NameResolutionProfile controls the LLMNR / NBT-NS decoys (D-55). Only the
@@ -99,9 +97,7 @@ var Profiles = map[string]*HoneypotProfile{
 			DNSDomain:     "localdomain",
 			NativeOS:      "Windows 10 Pro 19042",
 			NativeLanman:  "Windows 10 6.3",
-			ServerGUID:    "00000000000000000000000000000000",
 			SigningPolicy: 0,
-			NtlmChallenge: "0000000000000000",
 		},
 	},
 	"linux_server": {
@@ -110,7 +106,7 @@ var Profiles = map[string]*HoneypotProfile{
 		Services:    []string{"http_linux", "ssh_linux", "ftp_linux", "telnet_linux"},
 		Telnet: TelnetProfile{
 			TemplateName:        "telnet_linux",
-			Banner:              "Ubuntu 22.04 LTS localhost tty1\r\n\r\nlogin: ",
+			Banner:              "Ubuntu 22.04.3 LTS\r\nubuntu-srv login: ",
 			PasswordPrompt:      "Password: ",
 			LoginFailedResponse: "\r\nLogin incorrect\r\n",
 		},
@@ -140,9 +136,7 @@ var Profiles = map[string]*HoneypotProfile{
 			DNSDomain:     "localdomain",
 			NativeOS:      "Samba 4.15.13-Ubuntu",
 			NativeLanman:  "Samba 4.15.13-Ubuntu",
-			ServerGUID:    "11223344556677889900aabbccddeeff",
 			SigningPolicy: 1,
-			NtlmChallenge: "1122334455667788",
 		},
 		NameResolution: NameResolutionProfile{
 			DecoyNames: []string{"ubuntu-srv"},
@@ -184,9 +178,7 @@ var Profiles = map[string]*HoneypotProfile{
 			DNSDomain:     "corp.local",
 			NativeOS:      "Windows Server 2019 Standard 17763",
 			NativeLanman:  "Windows Server 2019 6.3",
-			ServerGUID:    "7da29f0dd5324af6a9b7227bb3140f9c",
 			SigningPolicy: 1,
-			NtlmChallenge: "0123456789abcdef",
 		},
 		NameResolution: NameResolutionProfile{
 			// The persona host plus the SQL server named in the SMB decoy

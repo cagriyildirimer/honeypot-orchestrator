@@ -463,6 +463,18 @@ func (db *DB) SaveSystemSetting(ctx context.Context, key, value string) error {
 	return err
 }
 
+// EnsureSystemSetting stores value under key unless the key already
+// exists, and returns the stored value. Concurrent first-time callers all
+// get the same value.
+func (db *DB) EnsureSystemSetting(ctx context.Context, key, value string) (string, error) {
+	_, err := db.Pool.Exec(ctx, `INSERT INTO system_settings (setting_key, setting_value) VALUES ($1, $2)
+		ON CONFLICT (setting_key) DO NOTHING`, key, value)
+	if err != nil {
+		return "", err
+	}
+	return db.GetSystemSetting(ctx, key)
+}
+
 // ThreatIntelEntry is a cached enrichment result and when it was stored.
 type ThreatIntelEntry struct {
 	Data      string
