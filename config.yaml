@@ -9,9 +9,12 @@ web:
   host: "127.0.0.1"
   port: 8000
 
+# The panel admin password must NOT be stored here. Set HONEYPOT_AUTH_PASSWORD
+# in .env (./setup.sh generates a strong one). HONEYPOT_AUTH_USERNAME overrides
+# the username below.
 auth:
   username: "admin"
-  password: "admin123"
+  password: ""
 
 # API keys must NOT be committed here. Set them in .env instead:
 #   HONEYPOT_TI_ABUSEIPDB_KEY / HONEYPOT_TI_GREYNOISE_KEY

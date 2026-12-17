@@ -1,0 +1,22 @@
+# Build context: ./backend (see docker-compose*.yml)
+.git
+.claude
+.idea
+.vscode
+.env
+.env.*
+Dockerfile
+.dockerignore
+*.md
+# Python-era integration script and host-side helper scripts are not needed in the image
+tests/
+scripts/
+# Local build artefacts
+honeypot-daemon
+honeypot-daemon.exe
+*.exe
+*.test
+*.prof
+*.out
+logs/
+**/*_test.go

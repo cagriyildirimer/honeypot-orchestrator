@@ -1,26 +1,62 @@
+# Secrets come from .env (created by ./setup.sh, mode 600). There are no
+# built-in fallback passwords: compose refuses to start if they are missing.
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+# Baseline hardening applied to every service. Services add back only the
+# capabilities they really need via cap_add.
+x-hardening: &hardening
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+  logging: *default-logging
+
 services:
   postgres:
+    <<: *hardening
     image: postgres:15-alpine
     container_name: honeypot-postgres
     # Not published to the host. For local debugging use:
     #   docker exec -it honeypot-postgres psql -U honeypot
+    # The official entrypoint starts as root, fixes PGDATA ownership and then
+    # drops to the postgres user via su-exec; these caps are what it needs.
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
     environment:
       POSTGRES_USER: honeypot
-      POSTGRES_PASSWORD: honeypot_password
+      # Only applied when the pgdata volume is initialised for the first time.
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is not set in .env - run ./setup.sh}"
       POSTGRES_DB: honeypot
     volumes:
       - pgdata:/var/lib/postgresql/data
+    mem_limit: 1g
+    cpus: 1.0
+    pids_limit: 256
     restart: unless-stopped
 
+  # LAN mode: panel API only (decoys run in honeypot-decoys). No iptables here,
+  # so no capabilities, unprivileged user and a read-only root filesystem.
   honeypot-web:
+    <<: *hardening
     build:
       context: ./backend
       dockerfile: Dockerfile
     container_name: honeypot-web-lan
     depends_on:
       - postgres
-    cap_add:
-      - NET_ADMIN
+    user: "65534:65534"
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
     environment:
       HONEYPOT_HOST: "0.0.0.0"
       HONEYPOT_PROFILE: "windows_server"
@@ -30,9 +66,9 @@ services:
       HONEYPOT_WEB_HOST: "0.0.0.0"
       HONEYPOT_WEB_PORT: "8000"
       HONEYPOT_LOG_PATH: "/app/logs/events.jsonl"
-      HONEYPOT_DB_URL: "postgresql://honeypot:honeypot_password@postgres:5432/honeypot"
+      HONEYPOT_DB_URL: "postgresql://honeypot:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is not set in .env - run ./setup.sh}@postgres:5432/honeypot"
       HONEYPOT_AUTH_USERNAME: "${HONEYPOT_AUTH_USERNAME:-admin}"
-      HONEYPOT_AUTH_PASSWORD: "${HONEYPOT_AUTH_PASSWORD:-admin123}"
+      HONEYPOT_AUTH_PASSWORD: "${HONEYPOT_AUTH_PASSWORD:?HONEYPOT_AUTH_PASSWORD is not set in .env - run ./setup.sh}"
       HONEYPOT_TI_ABUSEIPDB_KEY: "${HONEYPOT_TI_ABUSEIPDB_KEY:-}"
       HONEYPOT_TI_GREYNOISE_KEY: "${HONEYPOT_TI_GREYNOISE_KEY:-}"
       HONEYPOT_LAN_IP: "${HONEYPOT_LAN_IP:-}"
@@ -56,12 +92,19 @@ services:
       HONEYPOT_SERVICE_RDP_WINDOWS_PORT: 3389
       HONEYPOT_SERVICE_WINRM_WINDOWS_PORT: 5985
     volumes:
-      - honeypot_logs:/app/logs
-      # Bind mount config.yaml from project root
-      - ./config.yaml:/app/config.yaml
+      # The panel only stats the log path; it never writes to the volume.
+      - honeypot_logs:/app/logs:ro
+      # config.yaml is only read by the daemon, never written.
+      - ./config.yaml:/app/config.yaml:ro
+    mem_limit: 512m
+    cpus: 1.0
+    pids_limit: 256
     restart: unless-stopped
 
+  # Decoys: NET_ADMIN for iptables (firewall, blacklist, fingerprint mangle) and
+  # NET_BIND_SERVICE for ports below 1024. Still root because of iptables.
   honeypot-decoys:
+    <<: *hardening
     build:
       context: ./backend
       dockerfile: Dockerfile
@@ -70,6 +113,7 @@ services:
       - postgres
     cap_add:
       - NET_ADMIN
+      - NET_BIND_SERVICE
     environment:
       HONEYPOT_HOST: "0.0.0.0"
       HONEYPOT_PROFILE: "windows_server"
@@ -77,7 +121,7 @@ services:
       HONEYPOT_DECOYS_ENABLED: "true"
       HONEYPOT_TI_WORKER_ENABLED: "false"
       HONEYPOT_LOG_PATH: "/app/logs/events.jsonl"
-      HONEYPOT_DB_URL: "postgresql://honeypot:honeypot_password@postgres:5432/honeypot"
+      HONEYPOT_DB_URL: "postgresql://honeypot:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is not set in .env - run ./setup.sh}@postgres:5432/honeypot"
       HONEYPOT_LAN_IP: "${HONEYPOT_LAN_IP:-}"
       # Standard decoy port overrides for LAN mode
       HONEYPOT_SERVICE_HTTP_WINDOWS_PORT: 80
@@ -100,21 +144,30 @@ services:
       HONEYPOT_SERVICE_WINRM_WINDOWS_PORT: 5985
     volumes:
       - honeypot_logs:/app/logs
-      # Bind mount config.yaml from project root
-      - ./config.yaml:/app/config.yaml
+      # config.yaml is only read by the daemon, never written.
+      - ./config.yaml:/app/config.yaml:ro
     networks:
       a_macvlan:
         ipv4_address: "${HONEYPOT_LAN_IP:?Set HONEYPOT_LAN_IP to the reserved LAN IP for the container}"
       default:
+    mem_limit: 768m
+    cpus: 1.5
+    pids_limit: 512
     restart: unless-stopped
 
+  # TI worker: no decoys, no iptables -> unprivileged user, no caps, read-only rootfs.
   honeypot-ti:
+    <<: *hardening
     build:
       context: ./backend
       dockerfile: Dockerfile
     container_name: honeypot-ti-lan
     depends_on:
       - postgres
+    user: "65534:65534"
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
     environment:
       HONEYPOT_HOST: "0.0.0.0"
       HONEYPOT_PROFILE: "windows_server"
@@ -122,24 +175,38 @@ services:
       HONEYPOT_DECOYS_ENABLED: "false"
       HONEYPOT_TI_WORKER_ENABLED: "true"
       HONEYPOT_LOG_PATH: "/app/logs/events.jsonl"
-      HONEYPOT_DB_URL: "postgresql://honeypot:honeypot_password@postgres:5432/honeypot"
+      HONEYPOT_DB_URL: "postgresql://honeypot:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is not set in .env - run ./setup.sh}@postgres:5432/honeypot"
       HONEYPOT_TI_ABUSEIPDB_KEY: "${HONEYPOT_TI_ABUSEIPDB_KEY:-}"
       HONEYPOT_TI_GREYNOISE_KEY: "${HONEYPOT_TI_GREYNOISE_KEY:-}"
     volumes:
-      - honeypot_logs:/app/logs
-      # Bind mount config.yaml from project root
-      - ./config.yaml:/app/config.yaml
+      # The TI worker never writes to the logs volume.
+      - honeypot_logs:/app/logs:ro
+      - ./config.yaml:/app/config.yaml:ro
+    mem_limit: 256m
+    cpus: 0.5
+    pids_limit: 128
     restart: unless-stopped
 
+  # nginx-unprivileged image (uid 101). Binding port 80 as non-root relies on
+  # net.ipv4.ip_unprivileged_port_start=0 inside the container netns.
   frontend:
+    <<: *hardening
     build:
       context: ./frontend
       dockerfile: Dockerfile
     container_name: honeypot-frontend-lan
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: 0
     ports:
       - "80:80"
     depends_on:
       - honeypot-web
+    mem_limit: 128m
+    cpus: 0.5
+    pids_limit: 64
     restart: unless-stopped
 
 volumes:
