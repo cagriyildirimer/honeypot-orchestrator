@@ -3,7 +3,10 @@ package database
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -11,7 +14,7 @@ import (
 )
 
 type Event struct {
-	ID        int             `json:"id"`
+	ID        int64           `json:"id"`
 	Timestamp time.Time       `json:"timestamp"`
 	Service   string          `json:"service"`
 	EventType string          `json:"event_type"`
@@ -21,130 +24,165 @@ type Event struct {
 	Details   json.RawMessage `json:"details"`
 }
 
+// DB bundles two connection pools:
+//
+//   - Pool serves the API, analytics, sessions, settings and defense sync. Every
+//     connection carries statement_timeout so a slow analytics query cannot pin
+//     a connection (or the pool) indefinitely.
+//   - IngestPool is a small dedicated pool used only for event writes, so the
+//     logger never queues behind dashboard queries during an attack.
 type DB struct {
-	Pool *pgxpool.Pool
+	Pool       *pgxpool.Pool
+	IngestPool *pgxpool.Pool
 }
 
+// Options tunes the pools. Zero values mean "use the default", except
+// StatementTimeout where 0 disables the timeout.
+type Options struct {
+	MaxConns         int32
+	IngestMaxConns   int32
+	StatementTimeout time.Duration
+	// MigrationTimeout bounds schema migration (which may rewrite big tables).
+	MigrationTimeout time.Duration
+	// SkipBigintMigration defers the events.id INT -> BIGINT rewrite.
+	SkipBigintMigration bool
+}
+
+const (
+	DefaultMaxConns         int32 = 20
+	DefaultIngestMaxConns   int32 = 4
+	DefaultStatementTimeout       = 15 * time.Second
+	DefaultMigrationTimeout       = 2 * time.Hour
+	pingTimeout                   = 10 * time.Second
+)
+
+// DefaultOptions returns the options used by Connect.
+func DefaultOptions() Options {
+	return Options{
+		IngestMaxConns:   DefaultIngestMaxConns,
+		StatementTimeout: DefaultStatementTimeout,
+		MigrationTimeout: DefaultMigrationTimeout,
+	}
+}
+
+// Connect opens the pools with DefaultOptions and migrates the schema.
 func Connect(ctx context.Context, connStr string) (*DB, error) {
-	config, err := pgxpool.ParseConfig(connStr)
+	return ConnectWithOptions(ctx, connStr, DefaultOptions())
+}
+
+// buildPoolConfigs derives the shared and ingest pool configurations.
+// pool_max_conns in the URL is honoured unless opts.MaxConns overrides it.
+func buildPoolConfigs(connStr string, opts Options) (*pgxpool.Config, *pgxpool.Config, error) {
+	mainCfg, err := pgxpool.ParseConfig(connStr)
 	if err != nil {
-		return nil, fmt.Errorf("unable to parse database connection string: %w", err)
+		return nil, nil, fmt.Errorf("unable to parse database connection string: %w", err)
+	}
+	ingestCfg, err := pgxpool.ParseConfig(connStr)
+	if err != nil {
+		return nil, nil, fmt.Errorf("unable to parse database connection string: %w", err)
 	}
 
-	config.MaxConns = 50
-	config.MinConns = 5
-	config.MaxConnIdleTime = 30 * time.Minute
+	switch {
+	case opts.MaxConns > 0:
+		mainCfg.MaxConns = opts.MaxConns
+	case !strings.Contains(connStr, "pool_max_conns"):
+		mainCfg.MaxConns = DefaultMaxConns
+	}
+	mainCfg.MinConns = 2
+	if mainCfg.MinConns > mainCfg.MaxConns {
+		mainCfg.MinConns = mainCfg.MaxConns
+	}
+	mainCfg.MaxConnIdleTime = 30 * time.Minute
+	// Options own this setting. In particular, zero must disable a timeout
+	// supplied in the connection string as documented by Options.
+	delete(mainCfg.ConnConfig.RuntimeParams, "statement_timeout")
+	if opts.StatementTimeout > 0 {
+		ms := opts.StatementTimeout.Milliseconds()
+		if ms < 1 {
+			ms = 1
+		}
+		mainCfg.ConnConfig.RuntimeParams["statement_timeout"] = strconv.FormatInt(ms, 10)
+	}
+	if _, ok := mainCfg.ConnConfig.RuntimeParams["application_name"]; !ok {
+		mainCfg.ConnConfig.RuntimeParams["application_name"] = "honeypot-api"
+	}
 
-	pool, err := pgxpool.NewWithConfig(ctx, config)
+	ingestMax := opts.IngestMaxConns
+	if ingestMax <= 0 {
+		ingestMax = DefaultIngestMaxConns
+	}
+	ingestCfg.MaxConns = ingestMax
+	ingestCfg.MinConns = 1
+	ingestCfg.MaxConnIdleTime = 30 * time.Minute
+	// Ingest is bounded by the logger's per-batch context deadline instead of
+	// statement_timeout, so a COPY is never cut mid-way by a server setting.
+	delete(ingestCfg.ConnConfig.RuntimeParams, "statement_timeout")
+	if _, ok := ingestCfg.ConnConfig.RuntimeParams["application_name"]; !ok {
+		ingestCfg.ConnConfig.RuntimeParams["application_name"] = "honeypot-ingest"
+	}
+	return mainCfg, ingestCfg, nil
+}
+
+// ConnectWithOptions opens both pools and migrates the schema. ctx bounds the
+// whole call; ping and migration additionally get their own timeouts.
+func ConnectWithOptions(ctx context.Context, connStr string, opts Options) (*DB, error) {
+	mainCfg, ingestCfg, err := buildPoolConfigs(connStr, opts)
+	if err != nil {
+		return nil, err
+	}
+
+	pool, err := pgxpool.NewWithConfig(ctx, mainCfg)
 	if err != nil {
 		return nil, fmt.Errorf("unable to connect to database: %w", err)
 	}
-
-	if err := pool.Ping(ctx); err != nil {
+	pingCtx, cancel := context.WithTimeout(ctx, pingTimeout)
+	err = pool.Ping(pingCtx)
+	cancel()
+	if err != nil {
 		pool.Close()
 		return nil, fmt.Errorf("database ping failed: %w", err)
 	}
 
-	db := &DB{Pool: pool}
-	if err := db.initSchema(ctx); err != nil {
+	ingest, err := pgxpool.NewWithConfig(ctx, ingestCfg)
+	if err != nil {
 		pool.Close()
+		return nil, fmt.Errorf("unable to create ingest pool: %w", err)
+	}
+
+	db := &DB{Pool: pool, IngestPool: ingest}
+
+	migTimeout := opts.MigrationTimeout
+	if migTimeout <= 0 {
+		migTimeout = DefaultMigrationTimeout
+	}
+	migCtx, cancel := context.WithTimeout(ctx, migTimeout)
+	defer cancel()
+	if err := migrate(migCtx, mainCfg.ConnConfig, opts); err != nil {
+		db.Close()
 		return nil, fmt.Errorf("failed to initialize database schema: %w", err)
 	}
 
 	return db, nil
 }
 
-func (db *DB) initSchema(ctx context.Context) error {
-	queries := []string{
-		`CREATE TABLE IF NOT EXISTS events (
-			id SERIAL PRIMARY KEY,
-			timestamp TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-			service VARCHAR(255) NOT NULL,
-			event_type VARCHAR(255) NOT NULL,
-			src_ip VARCHAR(255),
-			src_port INTEGER,
-			summary TEXT,
-			details JSONB
-		);`,
-		`CREATE INDEX IF NOT EXISTS idx_events_timestamp ON events(timestamp DESC);`,
-		`CREATE INDEX IF NOT EXISTS idx_events_src_ip ON events(src_ip);`,
-		`CREATE INDEX IF NOT EXISTS idx_events_service ON events(service);`,
-		`CREATE INDEX IF NOT EXISTS idx_events_event_type ON events(event_type);`,
-		`CREATE TABLE IF NOT EXISTS users (
-			id SERIAL PRIMARY KEY,
-			username VARCHAR(255) UNIQUE NOT NULL,
-			password_hash VARCHAR(255) NOT NULL,
-			role VARCHAR(255) NOT NULL DEFAULT 'viewer'
-		);`,
-		`CREATE TABLE IF NOT EXISTS sessions (
-			session_id VARCHAR(255) PRIMARY KEY,
-			username VARCHAR(255) NOT NULL,
-			role VARCHAR(255) NOT NULL DEFAULT 'viewer',
-			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-		);`,
-		`CREATE TABLE IF NOT EXISTS whitelist (
-			id SERIAL PRIMARY KEY,
-			ip VARCHAR(255) UNIQUE NOT NULL,
-			description VARCHAR(255),
-			timestamp TIMESTAMPTZ NOT NULL DEFAULT NOW()
-		);`,
-		`CREATE TABLE IF NOT EXISTS blacklist (
-			id SERIAL PRIMARY KEY,
-			ip VARCHAR(255) UNIQUE NOT NULL,
-			description VARCHAR(255),
-			timestamp TIMESTAMPTZ NOT NULL DEFAULT NOW()
-		);`,
-		`CREATE TABLE IF NOT EXISTS threat_intel_cache (
-			ip VARCHAR(255) PRIMARY KEY,
-			data JSONB NOT NULL,
-			updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-		);`,
-		`CREATE TABLE IF NOT EXISTS system_settings (
-			setting_key VARCHAR(255) PRIMARY KEY,
-			setting_value TEXT NOT NULL,
-			updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-		);`,
-		`CREATE TABLE IF NOT EXISTS audit_logs (
-			id SERIAL PRIMARY KEY,
-			timestamp TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-			username VARCHAR(255) NOT NULL,
-			action VARCHAR(255) NOT NULL,
-			details TEXT
-		);`,
-		`CREATE INDEX IF NOT EXISTS idx_audit_logs_timestamp ON audit_logs(timestamp DESC);`,
-		// NULL expires_at = permanent (manual) ban; automated bans carry a TTL.
-		`ALTER TABLE blacklist ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;`,
-	}
-
-	for _, q := range queries {
-		if _, err := db.Pool.Exec(ctx, q); err != nil {
-			return err
-		}
-	}
-
-	// Apply migration for existing databases to enlarge VARCHAR(255) setting_val to TEXT
-	alterQuery := "ALTER TABLE system_settings ALTER COLUMN setting_value TYPE TEXT;"
-	if _, err := db.Pool.Exec(ctx, alterQuery); err != nil {
-		// Log error but don't fail startup if column type is already TEXT or alter table is not supported
-		fmt.Printf("Database schema migration notice: %v (setting_value type change may already be applied)\n", err)
-	}
-
-	// Clean up legacy "http exploit" or "http_exploit" string filenames in details column for captured payloads
-	cleanupQuery := `
-		UPDATE events 
-		SET details = jsonb_set(details, '{filename}', '"http_payload.txt"'::jsonb)
-		WHERE event_type = 'captured_payload'
-		  AND (details->>'filename' = 'http exploit' OR details->>'filename' = 'http_exploit' OR details->>'filename' = 'http_exploit.bin');
-	`
-	_, _ = db.Pool.Exec(ctx, cleanupQuery)
-
-	return nil
-}
-
 func (db *DB) Close() {
+	if db == nil {
+		return
+	}
+	if db.IngestPool != nil {
+		db.IngestPool.Close()
+	}
 	if db.Pool != nil {
 		db.Pool.Close()
 	}
+}
+
+// ingest returns the pool used for event writes.
+func (db *DB) ingest() *pgxpool.Pool {
+	if db.IngestPool != nil {
+		return db.IngestPool
+	}
+	return db.Pool
 }
 
 func (db *DB) InsertEvent(ctx context.Context, evt *Event) error {
@@ -160,7 +198,7 @@ func (db *DB) InsertEvent(ctx context.Context, evt *Event) error {
 		detailsVal = nil
 	}
 
-	err := db.Pool.QueryRow(ctx, query,
+	err := db.ingest().QueryRow(ctx, query,
 		evt.Timestamp,
 		evt.Service,
 		evt.EventType,
@@ -200,7 +238,7 @@ func (db *DB) InsertEventsBatch(ctx context.Context, events []*Event) error {
 		}
 	}
 
-	_, err := db.Pool.CopyFrom(
+	_, err := db.ingest().CopyFrom(
 		ctx,
 		pgx.Identifier{"events"},
 		[]string{"timestamp", "service", "event_type", "src_ip", "src_port", "summary", "details"},
@@ -223,6 +261,12 @@ type Session struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
+// SessionTTL is the absolute lifetime of a dashboard session.
+const SessionTTL = 24 * time.Hour
+
+// ErrSessionExpired is returned by GetSession for sessions older than SessionTTL.
+var ErrSessionExpired = errors.New("session expired")
+
 func (db *DB) GetUser(ctx context.Context, username string) (*User, error) {
 	query := "SELECT id, username, password_hash, role FROM users WHERE username = $1"
 	u := &User{}
@@ -233,6 +277,9 @@ func (db *DB) GetUser(ctx context.Context, username string) (*User, error) {
 	return u, nil
 }
 
+// SaveUser upserts a user. Prefer CreateUser / UpdateUserPassword /
+// UpdateUserRole, which do not resurrect concurrently deleted users and which
+// revoke sessions.
 func (db *DB) SaveUser(ctx context.Context, username, passwordHash, role string) error {
 	query := `
 		INSERT INTO users (username, password_hash, role)
@@ -244,14 +291,94 @@ func (db *DB) SaveUser(ctx context.Context, username, passwordHash, role string)
 	return err
 }
 
+// CreateUser inserts a new user and reports whether it was created (false if
+// the username already exists).
+func (db *DB) CreateUser(ctx context.Context, username, passwordHash, role string) (bool, error) {
+	tag, err := db.Pool.Exec(ctx,
+		`INSERT INTO users (username, password_hash, role) VALUES ($1, $2, $3) ON CONFLICT (username) DO NOTHING`,
+		username, passwordHash, role)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
+// revokeSessionsTx deletes every session of username except keepSessionID
+// (pass "" to revoke all).
+func revokeSessionsTx(ctx context.Context, tx pgx.Tx, username, keepSessionID string) error {
+	_, err := tx.Exec(ctx, "DELETE FROM sessions WHERE username = $1 AND session_id <> $2", username, keepSessionID)
+	return err
+}
+
+// UpdateUserPassword changes the password hash and, in the same transaction,
+// revokes all sessions of the user except keepSessionID. Returns
+// pgx.ErrNoRows if the user does not exist.
+func (db *DB) UpdateUserPassword(ctx context.Context, username, passwordHash, keepSessionID string) error {
+	return pgx.BeginFunc(ctx, db.Pool, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, "UPDATE users SET password_hash = $2 WHERE username = $1", username, passwordHash)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return pgx.ErrNoRows
+		}
+		return revokeSessionsTx(ctx, tx, username, keepSessionID)
+	})
+}
+
+// ReplacePasswordHash swaps oldHash for newHash only if the stored hash is
+// still oldHash (compare-and-swap, safe when several nodes start at once) and
+// revokes all sessions of the user. Reports whether the swap happened.
+func (db *DB) ReplacePasswordHash(ctx context.Context, username, oldHash, newHash string) (bool, error) {
+	swapped := false
+	err := pgx.BeginFunc(ctx, db.Pool, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, "UPDATE users SET password_hash = $3 WHERE username = $1 AND password_hash = $2", username, oldHash, newHash)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return nil
+		}
+		swapped = true
+		return revokeSessionsTx(ctx, tx, username, "")
+	})
+	return swapped, err
+}
+
+// UpdateUserRole changes the role and revokes all sessions of the user except
+// keepSessionID, in one transaction. Returns pgx.ErrNoRows for unknown users.
+func (db *DB) UpdateUserRole(ctx context.Context, username, role, keepSessionID string) error {
+	return pgx.BeginFunc(ctx, db.Pool, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, "UPDATE users SET role = $2 WHERE username = $1", username, role)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return pgx.ErrNoRows
+		}
+		return revokeSessionsTx(ctx, tx, username, keepSessionID)
+	})
+}
+
+// DeleteUser removes the user and all of its sessions in one transaction.
 func (db *DB) DeleteUser(ctx context.Context, username string) error {
-	query := "DELETE FROM users WHERE username = $1"
-	_, err := db.Pool.Exec(ctx, query, username)
+	return pgx.BeginFunc(ctx, db.Pool, func(tx pgx.Tx) error {
+		if err := revokeSessionsTx(ctx, tx, username, ""); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, "DELETE FROM users WHERE username = $1", username)
+		return err
+	})
+}
+
+// DeleteUserSessions revokes every session of username except keepSessionID.
+func (db *DB) DeleteUserSessions(ctx context.Context, username, keepSessionID string) error {
+	_, err := db.Pool.Exec(ctx, "DELETE FROM sessions WHERE username = $1 AND session_id <> $2", username, keepSessionID)
 	return err
 }
 
 func (db *DB) GetAllUsers(ctx context.Context) ([]*User, error) {
-	query := "SELECT id, username, role FROM users"
+	query := "SELECT id, username, role FROM users ORDER BY id"
 	rows, err := db.Pool.Query(ctx, query)
 	if err != nil {
 		return nil, err
@@ -266,19 +393,26 @@ func (db *DB) GetAllUsers(ctx context.Context) ([]*User, error) {
 		}
 		users = append(users, u)
 	}
-	return users, nil
+	return users, rows.Err()
 }
 
+// GetSession returns a live session. The role is read from the users table on
+// every call (sessions.role is only a historical copy), so a demoted or
+// deleted user loses access immediately.
 func (db *DB) GetSession(ctx context.Context, sessionID string) (*Session, error) {
-	query := "SELECT session_id, username, role, created_at FROM sessions WHERE session_id = $1"
+	query := `
+		SELECT s.session_id, s.username, u.role, s.created_at
+		FROM sessions s
+		JOIN users u ON u.username = s.username
+		WHERE s.session_id = $1`
 	s := &Session{}
 	err := db.Pool.QueryRow(ctx, query, sessionID).Scan(&s.SessionID, &s.Username, &s.Role, &s.CreatedAt)
 	if err != nil {
 		return nil, err
 	}
-	if time.Since(s.CreatedAt) > 24*time.Hour {
+	if time.Since(s.CreatedAt) > SessionTTL {
 		_ = db.DeleteSession(ctx, sessionID)
-		return nil, fmt.Errorf("session expired")
+		return nil, ErrSessionExpired
 	}
 	return s, nil
 }
@@ -301,8 +435,9 @@ func (db *DB) DeleteSession(ctx context.Context, sessionID string) error {
 }
 
 func (db *DB) CleanupExpiredSessions(ctx context.Context) error {
-	query := "DELETE FROM sessions WHERE created_at < $1"
-	_, err := db.Pool.Exec(ctx, query, time.Now().UTC().Add(-24*time.Hour))
+	// Also drops sessions whose user no longer exists.
+	query := "DELETE FROM sessions WHERE created_at < $1 OR NOT EXISTS (SELECT 1 FROM users u WHERE u.username = sessions.username)"
+	_, err := db.Pool.Exec(ctx, query, time.Now().UTC().Add(-SessionTTL))
 	return err
 }
 
@@ -396,5 +531,5 @@ func (db *DB) GetAuditLogs(ctx context.Context, limit int) ([]AuditLogEntry, err
 		}
 		logs = append(logs, entry)
 	}
-	return logs, nil
+	return logs, rows.Err()
 }
