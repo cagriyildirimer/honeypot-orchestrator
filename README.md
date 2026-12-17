@@ -4,14 +4,12 @@ Profil tabanlı, modüler ve lab odaklı bir honeypot yönetim sistemi. Bu siste
 
 Bu proje gerçek servis, exploit veya saldırı aracı değildir. Amaç kontrollü bir savunma/lab ortamında tarama, parmak izi alma ve kimlik denemesi gibi saldırgan davranışlarını gözlemlemektir.
 
-## 🏗️ Mimari (Mikroservisler)
+## 🏗️ Mimari
 
-Proje tamamen Dockerize edilmiş ve görev odaklı mikroservislere ayrılmıştır:
+Proje Docker ile çalışır ve görev odaklı servislere ayrılmıştır:
 
 - **`frontend`**: React tabanlı modern Single Page Application (SPA). Nginx üzerinden sunulur ve kullanıcıya dinamik 3D harita, istatistikler ve analiz sayfaları sunar.
-- **`honeypot-web`**: FastAPI tabanlı arka plan (backend) sunucusu. Frontend'in API isteklerini karşılar, kimlik doğrulama, session yönetimi ve veritabanı okuma işlemlerini yapar. Yetkisiz (non-root) çalışır.
-- **`honeypot-decoy`**: Esas tuzak servislerini (HTTP, SSH, FTP, SMB, RDP vb.) başlatan ve yöneten modüldür. `SERVICE_REGISTRY` yapısı ile eklenti (plug-and-play) mantığında çalışır.
-- **`honeypot-system`**: İşletim sisteminin ağ kimliğini (sysctl TTL, TCP Window, SACK) ve dinamik güvenlik duvarı (iptables) kurallarını yönetir. Root yetkileri (`NET_ADMIN`) ile çalışır.
+- **`honeypot-web`**: Go daemon'ını çalıştırır. Standart modda panel API'sini ve HTTP, SSH, FTP, SMB, RDP gibi decoy listener'larını aynı süreçte yönetir. `NET_ADMIN` ve düşük portlar için `NET_BIND_SERVICE` yetkileriyle sınırlandırılmıştır.
 - **`honeypot-ti`**: Threat Intelligence (Tehdit İstihbaratı) işçisidir. Belirli aralıklarla veritabanındaki yeni IP adreslerini tarar; AbuseIPDB, GreyNoise, Tor Exit Node ve GeoIP veritabanları üzerinden saldırgan IP'lerini zenginleştirir. API anahtarı yoksa veya sorgu başarısız olursa skor uydurulmaz: Abuse skoru `N/A`, GreyNoise sınıfı `unknown` gösterilir. Sonuçlar 24 saat önbelleklenir; eksik kalan (hata alan ya da sonradan anahtar eklenen) kayıtlar 1 saat sonra yeniden sorgulanır.
 - **`postgres`**: Sistem state'ini, olay (event) loglarını, kullanıcı ayarlarını ve TI önbelleğini saklayan merkezi veritabanı sunucusudur.
 
@@ -40,11 +38,7 @@ Orkestratör, uygulanan profile göre konteynerin ağ ad alanında (network name
 
 Sistemi başlattıktan sonra panele erişim sağlayabilirsiniz. (Docker port map ayarlarına göre port değişebilir, varsayılan `80` veya `8080`).
 
-Varsayılan giriş bilgileri (`.env` üzerinden değiştirilebilir):
-```text
-Username: admin
-Password: admin123
-```
+Yerleşik bir yönetici şifresi yoktur. İlk kurulumda `./setup.sh`, `.env` dosyasına güçlü bir şifre üretir veya girdiğiniz en az 12 karakterli şifreyi kaydeder. Kullanıcı adı aksi belirtilmezse `admin` olur. Compose, gerekli şifreler eksikken başlamayı reddeder.
 
 Kullanıcı yetkileri (RBAC):
 - **`admin`**: Profili değiştirebilir, sistem ayarlarını yönetebilir, kara/beyaz listeyi düzenleyebilir.
@@ -52,14 +46,14 @@ Kullanıcı yetkileri (RBAC):
 
 ## 🚀 Başlangıç
 
-Sistem tamamen Docker tabanlıdır. Lokalinizde Python ortamı kurmanıza gerek yoktur.
-Başlatmak için:
+Sistem tamamen Docker tabanlıdır; yerel bir Go veya Python ortamı kurmanız gerekmez. İlk çalıştırmada yapılandırmayı ve güçlü gizli değerleri üretin:
 ```bash
-docker-compose up -d --build
+./setup.sh
+docker compose up -d --build
 ```
 Durdurmak için:
 ```bash
-docker-compose down
+docker compose down
 ```
 
 Tüm sistem verisi Docker volume (`pgdata`) aracılığıyla korunur.
