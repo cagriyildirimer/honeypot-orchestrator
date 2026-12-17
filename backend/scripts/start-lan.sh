@@ -259,12 +259,12 @@ echo "  Subnet    : $HONEYPOT_LAN_SUBNET"
 echo "  Gateway   : $HONEYPOT_LAN_GATEWAY"
 echo "  Network   : $HONEYPOT_LAN_NETWORK"
 echo "  Honeypot  : $HONEYPOT_LAN_IP"
-echo "  Dashboard : http://$IFACE_IP (Ana makinenizin IP'si)"
+echo "  Dashboard : https://$IFACE_IP (Ana makinenizin IP'si)"
 
 if (( DETACHED )); then
   docker compose -f docker-compose.lan.yml up --build -d
   echo "Container network details:"
-  docker inspect honeypot-decoys-lan \
+  docker inspect honeypot-firewall-lan \
     --format '  IP={{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}} Gateway={{range .NetworkSettings.Networks}}{{.Gateway}}{{end}}'
   echo "Published host ports (Frontend):"
   docker inspect honeypot-frontend-lan \

@@ -1,13 +1,14 @@
 package system
 
 import (
+	"errors"
 	"fmt"
 	"log"
-	"net"
 	"os"
 	"os/exec"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"honeypot-orchestrator/backend/internal/logger"
 )
@@ -24,7 +25,7 @@ func runCommand(name string, args ...string) error {
 
 func SetupFirewall(activePorts []PortProto, webPort *int) {
 	runCommand("iptables", "-N", "HONEYPOT_INPUT")
-	runCommand("iptables", "-N", "HONEYPOT_BLACKLIST")
+	runCommand("iptables", "-N", blacklistChain)
 
 	runCommand("iptables", "-F", "HONEYPOT_INPUT")
 
@@ -41,7 +42,7 @@ func SetupFirewall(activePorts []PortProto, webPort *int) {
 		runCommand("iptables", "-A", "HONEYPOT_INPUT", "-p", "tcp", "--dport", strconv.Itoa(*webPort), "-j", "ACCEPT")
 	}
 
-	runCommand("iptables", "-A", "HONEYPOT_INPUT", "-j", "HONEYPOT_BLACKLIST")
+	runCommand("iptables", "-A", "HONEYPOT_INPUT", "-j", blacklistChain)
 
 	for _, p := range activePorts {
 		runCommand("iptables", "-A", "HONEYPOT_INPUT", "-p", p.Proto, "--dport", strconv.Itoa(p.Port), "-j", "ACCEPT")
@@ -52,23 +53,69 @@ func SetupFirewall(activePorts []PortProto, webPort *int) {
 	runCommand("iptables", "-A", "HONEYPOT_INPUT", "-p", "icmp", "-j", "DROP")
 }
 
-func ApplyNFQueueRules(profileName string) {
-	runCommand("iptables", "-D", "OUTPUT", "-p", "tcp", "--tcp-flags", "SYN,ACK", "SYN,ACK", "-j", "NFQUEUE", "--queue-num", "1")
-
-	if profileName == "windows_server" {
-		runCommand("iptables", "-I", "OUTPUT", "1", "-p", "tcp", "--tcp-flags", "SYN,ACK", "SYN,ACK", "-j", "NFQUEUE", "--queue-num", "1")
-		log.Println("NFQUEUE rules applied for windows_server profile.")
-	} else {
-		log.Println("NFQUEUE rules removed for non-windows profile.")
+// removeLegacyNFQueueRule deletes the SYN-ACK NFQUEUE rule installed by
+// earlier versions. That rule sent every outgoing SYN-ACK to a userspace queue
+// whose consumer accepted packets unmodified; without --queue-bypass, any
+// failure of the consumer dropped all TCP handshakes (decoys and panel alike).
+func removeLegacyNFQueueRule() {
+	for i := 0; i < 16; i++ {
+		if err := runCommand("iptables", "-D", "OUTPUT", "-p", "tcp", "--tcp-flags", "SYN,ACK", "SYN,ACK", "-j", "NFQUEUE", "--queue-num", "1"); err != nil {
+			return
+		}
 	}
 }
 
+const fingerprintChain = "HONEYPOT_FP"
+
+// windowsFingerprintRules are appended to the mangle HONEYPOT_FP chain for the
+// windows_server profile. The linux profile leaves the chain empty (kernel defaults).
+var windowsFingerprintRules = []struct {
+	label string
+	args  []string
+}{
+	{"ttl=128", []string{"-j", "TTL", "--ttl-set", "128"}},
+	{"tcp_timestamps=stripped", []string{"-p", "tcp", "-j", "TCPOPTSTRIP", "--strip-options", "timestamp"}},
+	{"tcp_ecn=removed", []string{"-p", "tcp", "-j", "ECN", "--ecn-tcp-remove"}},
+}
+
+// ApplyFingerprintMangle (re)builds the outgoing fingerprint chain in the mangle table.
+func ApplyFingerprintMangle(isWindows bool) (applied []string, failed []string) {
+	runCommand("iptables", "-t", "mangle", "-N", fingerprintChain)
+	if err := runCommand("iptables", "-t", "mangle", "-F", fingerprintChain); err != nil {
+		return nil, []string{fmt.Sprintf("mangle chain %s (%v)", fingerprintChain, err)}
+	}
+	if err := runCommand("iptables", "-t", "mangle", "-C", "OUTPUT", "-j", fingerprintChain); err != nil {
+		if err := runCommand("iptables", "-t", "mangle", "-I", "OUTPUT", "1", "-j", fingerprintChain); err != nil {
+			return nil, []string{fmt.Sprintf("mangle OUTPUT hook (%v)", err)}
+		}
+	}
+	if !isWindows {
+		return nil, nil
+	}
+	for _, rule := range windowsFingerprintRules {
+		args := append([]string{"-t", "mangle", "-A", fingerprintChain}, rule.args...)
+		if err := runCommand("iptables", args...); err != nil {
+			failed = append(failed, fmt.Sprintf("iptables mangle %s (%v)", rule.label, err))
+		} else {
+			applied = append(applied, "iptables:"+rule.label)
+		}
+	}
+	return applied, failed
+}
+
 func CleanupFirewall() {
+	runCommand("iptables", "-t", "mangle", "-D", "OUTPUT", "-j", fingerprintChain)
+	runCommand("iptables", "-t", "mangle", "-F", fingerprintChain)
+	runCommand("iptables", "-t", "mangle", "-X", fingerprintChain)
 	runCommand("iptables", "-D", "INPUT", "-j", "HONEYPOT_INPUT")
 	runCommand("iptables", "-F", "HONEYPOT_INPUT")
 	runCommand("iptables", "-X", "HONEYPOT_INPUT")
-	runCommand("iptables", "-F", "HONEYPOT_BLACKLIST")
-	runCommand("iptables", "-X", "HONEYPOT_BLACKLIST")
+	runCommand("iptables", "-F", blacklistChain)
+	runCommand("iptables", "-X", blacklistChain)
+	runCommand("ip6tables", "-D", "INPUT", "-j", blacklistChain)
+	runCommand("ip6tables", "-F", blacklistChain)
+	runCommand("ip6tables", "-X", blacklistChain)
+	resetBlacklistState()
 	log.Println("Honeypot firewall cleanup completed.")
 }
 
@@ -123,16 +170,32 @@ func ApplyProfileNetworkSettings(
 
 	var modifiedParams []string
 	var failedParams []string
+	readOnlySysctls := 0
 
 	for name, pair := range sysctlPaths {
 		path := pair[0]
 		val := pair[1]
 		err := os.WriteFile(path, []byte(val), 0644)
 		if err != nil {
+			if errors.Is(err, syscall.EROFS) {
+				// Expected without --privileged: Docker mounts /proc/sys read-only.
+				readOnlySysctls++
+				continue
+			}
 			failedParams = append(failedParams, fmt.Sprintf("%s (%v)", name, err))
 		} else {
 			modifiedParams = append(modifiedParams, fmt.Sprintf("%s=%s", name, val))
 		}
+	}
+
+	// TTL / TCP timestamp / ECN fingerprint via iptables mangle. Needs only
+	// NET_ADMIN, so it works in unprivileged containers where sysctls are read-only.
+	mangleApplied, mangleFailed := ApplyFingerprintMangle(isWindows)
+	modifiedParams = append(modifiedParams, mangleApplied...)
+	failedParams = append(failedParams, mangleFailed...)
+
+	if readOnlySysctls > 0 {
+		log.Printf("Network tuning: %d sysctls are read-only in this container (not privileged); using iptables mangle rules for TTL/timestamps/ECN.\n", readOnlySysctls)
 	}
 
 	if len(failedParams) > 0 {
@@ -163,25 +226,5 @@ func ApplyProfileNetworkSettings(
 		wPort = &webPort
 	}
 	SetupFirewall(activePorts, wPort)
-	ApplyNFQueueRules(profileName)
-}
-
-func ApplyFirewallRule(ipOrMac string) {
-	if net.ParseIP(ipOrMac) != nil {
-		runCommand("iptables", "-A", "HONEYPOT_BLACKLIST", "-s", ipOrMac, "-j", "DROP")
-	} else if strings.Contains(ipOrMac, ":") {
-		runCommand("iptables", "-A", "HONEYPOT_BLACKLIST", "-m", "mac", "--mac-source", ipOrMac, "-j", "DROP")
-	} else {
-		runCommand("iptables", "-A", "HONEYPOT_BLACKLIST", "-s", ipOrMac, "-j", "DROP")
-	}
-}
-
-func RemoveFirewallRule(ipOrMac string) {
-	if net.ParseIP(ipOrMac) != nil {
-		runCommand("iptables", "-D", "HONEYPOT_BLACKLIST", "-s", ipOrMac, "-j", "DROP")
-	} else if strings.Contains(ipOrMac, ":") {
-		runCommand("iptables", "-D", "HONEYPOT_BLACKLIST", "-m", "mac", "--mac-source", ipOrMac, "-j", "DROP")
-	} else {
-		runCommand("iptables", "-D", "HONEYPOT_BLACKLIST", "-s", ipOrMac, "-j", "DROP")
-	}
+	removeLegacyNFQueueRule()
 }

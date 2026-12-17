@@ -1,3 +1,5 @@
+import { clearSensitiveStorage } from './lib/sanitize.js';
+
 // Dynamic status messages for the cybersecurity boot-up sequence
 const loaderStages = [
   { percent: 0, text: "Initializing secure operations console..." },
@@ -130,6 +132,10 @@ async function bootstrapLogin() {
   } catch (error) {
     // Not authenticated, continue to splash and login card
   }
+
+  // Not authenticated: drop any attacker-derived alert data left by a previous
+  // session (expired session, closed tab) before a new user logs in (E-12).
+  clearSensitiveStorage((() => { try { return window.localStorage; } catch (e) { return null; } })());
 
   // If not authenticated, play the beautiful splash boot-up sequence
   runSplashSequence(() => {

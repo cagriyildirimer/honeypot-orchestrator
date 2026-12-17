@@ -1,11 +1,243 @@
 # Honeypot Orchestrator - Memory & Next Steps
 
+## 2026-12-17 — HTTP persona'ları profile göre
+
+- `tcp/http_personas.go`: `httpPersonaFor` önce `HONEYPOT_HTTP_PERSONA` env'ine, sonra `profile.HTTP.Persona`'ya bakıyor; ikisi de boşsa fortigate.
+  - linux_server → nginx (Ubuntu 1.18.0 varsayılan site, 612 bayt; ETag ve Last-Modified persona Built zamanından).
+  - windows_server → iis (iisstart.htm + iisstart.png, IIS 404/405 sayfaları, X-Powered-By: ASP.NET).
+- FortiGate kodu `fortigateResponse` içine taşındı, env ile seçilebiliyor. credential_attempt özeti persona'yı yazıyor; FORTIGATE-VM64 alan adı yalnızca fortigate persona'sında ekleniyor.
+- Büyük başlık 400 yanıtı persona'ya göre: nginx sayfası / http.sys (Microsoft-HTTPAPI/2.0) / FortiGate.
+- Kabuktaki `/var/www/html/index.html` = `nginxDefaultPage`.
+- Doğrulama: nmap -sV ile `nginx 1.18.0 (Ubuntu)` ve `Microsoft IIS httpd 10.0`; whatweb başlıkları doğru tanıdı.
+- Bilinen küçük fark: iisstart.png 169 bayt (gerçeği yaklaşık 99 KB, düz mavi PNG).
+
+## 2026-12-17 — Yapılandırma temizliği
+
+- `HONEYPOT_HOST` artık config.yaml'daki servis `host` değerinin önünde. Öncelik: servis env > HONEYPOT_HOST > servis dosya > genel dosya. Önceden config.yaml her servise 0.0.0.0 yazdığı için HONEYPOT_HOST servislerde etkisizdi.
+- Profillerden kullanılmayan alanlar silindi: HTTPProfile (tamamı), tüm TemplateName alanları, SSH LoginPrompt/PasswordPromptTemplate/DeniedMessage. Panel API'si yalnızca Name/DisplayName/Services kullanıyor.
+- Hostname: geçersiz kılma ayarı yok; banner, persona, SMB ve LLMNR aynı `ubuntu-srv`'yi kullanıyor. Bunu `persona_consistency_test.go` koruyor.
+- Not: HTTP decoy her iki profilde de FortiGate gibi görünüyor (silinen HTTPProfile nginx/IIS diyordu). Bu bilinçli bir karar olabilir, kullanıcıya soruldu.
+- NTLM hash yakalama ve HTTP CVE kural motoru bu oturumda yapılmadı (iki iş de yapılamayacağı için bırakıldı).
+
+## 2026-12-17 — Telnet IAC + Mirai/BusyBox
+
+- Telnet katmanı (`tcp/telnet_proto.go`):
+  - IAC görüşmesi bağlantının başından yapılıyor. linuxTelnetd ve windowsTelnetd dizileri var. İki tur: ilk turun yanıtları 1 sn, ikinci turunkiler 0,6 sn bekleniyor; hiç yanıt yoksa 0,2 sn.
+  - Kendi isteklerimize gelen yanıtlara karşılık verilmiyor, böylece döngü oluşmuyor.
+  - `telnetTerm.readLine` satır disiplinini sağlıyor: yankı, BS, ^U, ^C, ^D ve ESC dizilerini yok sayma. Şifre yankılanmıyor.
+  - Kayıt artık localEcho=false; girdi IAC'siz kaydediliyor.
+- Yeni olay `telnet_negotiation` (terim, boyut, yanıtlanan seçenek sayısı); özeti tam istemci / bot / ham soket ayrımını yapıyor.
+- Kabuk (`tcp/shell_busybox.go`):
+  - `busybox` komutu: `applet not found`, `--list`, applet dağıtımı.
+  - `tftp` kaydediliyor, çekilmiyor; `enable` komutu eklendi.
+  - Sistem ikilileri gerçek boyutlu, x86-64 ELF başlıklı stub'lar (`isSystemStub`).
+  - `sh.abs` içinde `mergedUsr` eşlemesi (/bin → /usr/bin).
+  - ELF çalıştırılınca `captureDropped`: `captured_payload`, `source: shell_drop`, `elf_machine`. Yabancı mimari "Exec format error" veriyor.
+  - `unescapeC` tek geçişte çalışıyor (\\, \xHH, \0NNN, \NNN).
+- Gerçekçilik düzeltmeleri:
+  - Telnet kabuğunda SSH_CLIENT/SSH_CONNECTION değişkenleri yok.
+  - `ls` dosya operandını verildiği gibi yazıyor.
+  - `$TERM` ve `stty size` istemcinin terminalini gösteriyor (`termInfo`; SSH'de de).
+- Gerçek Docker'da doğrulandı:
+  - Mirai benzeri istemcide probe, kami testi, x86-64 mimari okuması, 864 baytlık echo yüklemesi ve çalıştırma geçti; dosya captured_malware klasörüne kaydedildi.
+  - Gerçek `telnet` istemcisiyle öykünülmüş kabuk ve sandbox'ta TERM, boyut ve yeniden boyutlandırma doğru geldi; SSH bozulmadı.
+
+## 2026-12-17 — CI
+
+- `.github/workflows/ci.yml` içindeki job'lar: backend (gofmt, tidy, vet, race), govulncheck, frontend (ci, test, build, audit), config (compose config, bash -n, shellcheck -S error), images (3 imaj build).
+- Workflow ayarları: Go `1.26.x` + check-latest; `permissions: contents read`; checkout'ta `persist-credentials: false`.
+- govulncheck ilk çalışmada gerçek açık buldu:
+  - `x/crypto/ssh` içinde kanal deadlock DoS'u (GO-2026-6354/6355) ve source-address açığı; `x/text` içinde sonsuz döngü ve panic.
+  - Düzeltme: x/crypto v0.62.0, x/text v0.45.0. Bu sürümler Go 1.26 istediği için go.mod `go 1.26.0` oldu, Dockerfile'lar `golang:1.26-alpine`'e geçti.
+  - Go 1.26.12 ile tarama temiz.
+- Yerelde tüm adımlar geçti. Doğrulanamayanlar: shellcheck yerelde yok; workflow GitHub'da henüz hiç çalışmadı (push kullanıcıda).
+
+## 2026-12-17 — Telnet → sandbox
+
+- `runSandbox(sandboxTarget)` artık taşıma katmanından bağımsız: in/out/errOut, finish, cmdEvent alanlarını alıyor. SSH `sshSandboxTarget` ile, Telnet `TelnetHoneypot.runSandbox` ile bağlanıyor.
+- `tcp/telnet_proto.go`: IAC ayrıştırıcı.
+  - Karakter moduna geçiş: WILL ECHO, WILL SGA, DO NAWS, DO TTYPE; yanıtlar için 1,5 sn bekleniyor.
+  - CR LF ve CR NUL tek CR'ye çevriliyor; IAC IP, ^C oluyor; çıkışta 0xFF kaçırılıyor.
+  - Sandbox açılamazsa istemci WONT ECHO/SGA ile satır moduna döndürülüyor ve öykünülmüş kabuk çalışıyor.
+- TTY kaydı: karakter modunda girdiyi telnetIO kaydediyor (`recordedConn.skipInput`), IAC baytları kayda girmiyor; `SetLocalEcho(false)`.
+- Terminal kopunca `Session.Hangup()` (CloseWrite) çağrılıyor: broker oturumu kapatıyor, rapor yine geliyor. SSH TTY oturumları da bunu kullanıyor.
+- Öykünülmüş kabuğa `stty` ve `tty` eklendi; `stty size` için "command not found" ele veriyordu.
+- Gerçek Docker'da doğrulandı:
+  - Telnet ile breadcrumb girişi sandbox'a düştü; `TERM=xterm-256color`, boyut 43x132 geçti.
+  - telnet_command, fs değişiklikleri ve payload olayları loglandı; kopan bağlantı kapandı (exit 255).
+  - Broker kapalıyken öykünülmüş kabuğa geri dönüş çalıştı; SSH sandbox bozulmadı.
+
+## 2026-12-17 — SIEM "alerts" kapsamı
+
+- Liste `siem.IsAlert` içinde. Eklenenler: telnet/ftp komutları, winrm, mssql girişleri, ftp bounce, captured_payload, breadcrumb_*, sandbox_* ve egress_blocked.
+- Bağlantı gürültüsü ve protokol el sıkışmaları hâlâ dışarıda. Yeni olay tipi eklerken buraya da bakılmalı.
+
+## 2026-12-17 — Egress filtresi ve payload kotası (Faz 2'nin kalanı)
+
+- Yeni rol `HONEYPOT_ROLE=firewall` (`internal/firewall`), compose'da `honeypot-firewall`:
+  - Pod düzeni: ağ alanının ve portların sahibi firewall, decoy'lar `network_mode: service:honeypot-firewall` ile katılıyor. Firewall'un healthcheck'i `/tmp/firewall-ready` dosyasını bekliyor; decoy'lar ancak o sağlıklı olunca başlıyor (fail closed).
+  - NET_ADMIN yalnızca firewall'da (uid 65534'e düşüyor, tek yetkisi NET_ADMIN). Decoy'da yalnızca NET_BIND_SERVICE var (`HONEYPOT_FIREWALL=external`); orkestratör iptables'a dokunmuyor.
+- Egress (OUTPUT, `HONEYPOT_EGRESS` zinciri, yeni zincir takılıp eskisi sökülerek boşluksuz değiştiriliyor):
+  - İzin verilenler: lo, ESTABLISHED/RELATED, `HONEYPOT_EGRESS_ALLOW` (postgres:5432, honeypot-sandbox:7022; 30 sn'de bir yeniden çözülüyor), `siem_config` hedefleri, hız sınırlı (`HONEYPOT_EGRESS_FETCH_RATE`, varsayılan 20/dk) herkese açık adreslere TCP 80/443.
+  - Özel ve rezerve aralıklar `HONEYPOT_EGRESS_LAN` zincirine, geri kalan her şey `HONEYPOT_EGRESS_DENY` zincirine gidip REJECT ediliyor. Sayaçlar dakikada bir okunuyor, artış olursa `egress_blocked` olayı (lan, internet, ipv6) loglanıyor.
+  - IPv6'da yalnızca yanıt trafiğine izin var; global IPv6 adresi olup ip6tables çalışmıyorsa firewall başlamıyor.
+- Gelen trafik, blacklist ve parmak izi: firewall `orchestrator_state` (profil) ve `orchestrator_running` (portlar) ayarlarını 10 sn'de bir izliyor. Blacklist `defense.StartSync` ile, panelin silme yetkisi olmadan uygulanıyor.
+- Uygulama tarafı (`tcp/payload_limits.go`):
+  - İndirme hız sınırı: dakikada 20, IP başına 5; aşılırsa `rate_limited`.
+  - Aynı sha256 bir kez saklanıyor; `HONEYPOT_PAYLOAD_QUOTA_MB` (512) aşılınca en eskiler siliniyor.
+- Gerçek Docker ile doğrulandı:
+  - Decoy'un CapEff değeri yalnızca 0x400; root olarak exec edilse bile iptables'a dokunamıyor.
+  - Host, LAN, 169.254.169.254, 1.1.1.1:22 ve 8.8.8.8:53 engellendi; postgres, broker ve example.com açık.
+  - `egress_blocked` olayı LAN ve internet ayrımıyla loglandı.
+  - SSH ve sandbox akışı çalıştı; ban firewall'da uygulandı; profil değişince 14 port ve Windows parmak izi geldi.
+- Bilinen sınır: firewall konteyneri yeniden oluşturulursa decoy'lar ağsız kalır; `docker compose up -d` ile ikisi birlikte kalkmalı.
+
+## 2026-12-17 — G adımı (yüksek etkileşimli sandbox)
+
+- Akış: zayıf şifreyle giren saldırgan emüle shell'de kalır; yemden aldığı şifreyle (deploy, svc_backup, dbadmin) dönen kişi gerçek bir Ubuntu bash'ine alınır. Politika `HONEYPOT_SANDBOX_POLICY=breadcrumb|all|off`; yalnızca Linux persona'larında ve SSH'ta.
+- `internal/sandbox`:
+  - `protocol.go`: decoy ↔ broker çerçeveli protokol, istek doğrulama (kullanıcı listesi, hostname, yol, mod, boyut), `Home`.
+  - `docker.go`: SDK'sız, Unix soketi üzerinden Engine API (v1.44): create/start/exec+hijack/resize/changes/archive/remove.
+  - `broker.go`: IP başına bir kutu (en fazla 3 oturum, `HONEYPOT_SANDBOX_PER_IP`); global sınır `HONEYPOT_SANDBOX_MAX`. Kutu son oturumdan `GRACE` (2 dk) sonra siliniyor, `LIFETIME` (2 sa) sonra yeni oturum almıyor. Oturum başına watchdog: boşta kalma 10 dk, en uzun 30 dk, disk 200 MB. Rapor: docker diff (üst dizin gürültüsü ve değişmeyen yemler ayıklanıyor), yeni veya büyüyen dosyalar 2 MB / 20 dosya / 10 MB sınırıyla geri gönderiliyor.
+  - `client.go`: decoy tarafı; broker yoksa veya meşgulse `sandbox_unavailable` loglanıyor, emüle shell'e düşülüyor.
+- Decoy: `tcp/sandbox_bridge.go`. MOTD'yi kendisi basıyor, yem dosyalarını emüle VFS'den kopyalıyor (saldırganın orada yaptığı değişikliklerle). `lineCapture` ile komut satırları çıkarılıyor; Tab, geçmiş veya ok tuşu kullanılan satırlar `approximate` işaretli. Olaylar `session_id` ile açıkça yazılıyor.
+  - Olay tipleri: `sandbox_started`, `sandbox_ended`, `sandbox_fs_changes`, `sandbox_unavailable`; `captured_payload` (`source: sandbox`).
+- İmaj `sandbox/Dockerfile`:
+  - ubuntu:22.04; os-release 22.04.3'e çekildi; `uname` sarmalanıp persona kernel'ini gösteriyor.
+  - Kullanıcılar ve uid'ler emüle `/etc/passwd` ile aynı.
+  - PID 1, `sandbox/init.go` (yalnızca bekliyor ve zombi süreçleri topluyor; `ps`'te `/sbin/init`).
+  - ping'in dosya yetkisi kaldırıldı, setuid bitleri temizlendi.
+- Compose:
+  - `honeypot-sandbox` broker: uid 65534, `DOCKER_GID` grubu, salt-okunur FS, yalnızca `sandbox_ctl` (internal) ağında.
+  - `sandbox-image` imajı derleyip çıkıyor.
+  - `setup.sh` jetonu ve `DOCKER_GID`'i üretiyor, sandbox'ı açıp açmamayı soruyor; `update.sh` ikisini de şart koşuyor.
+- Panel: saldırgan sayfasında "Sandbox Sessions" kartı; API'de `sandboxes` alanı; ATT&CK'ta `sandbox_started` → T1021.004, T1059.004.
+- Gerçek Docker ile doğrulandı:
+  - Yem okundu, yemin şifresiyle sandbox'a girildi. Persona tutarlı: kernel, hostname, os-release, `/sbin/init`.
+  - Sandbox içinde CapEff, CapBnd, CapPrm 0; NoNewPrivs 1; seccomp açık; Docker soketi yok; ağ yalnızca lo; fork bomb pids sınırında kaldı.
+  - Bırakılan script yakalanıp "Unix Shell Script" olarak analiz edildi.
+  - İkinci pencere aynı dosyaları gördü; kutu bekleme süresinden sonra silindi.
+  - Yanlış jeton reddedildi; broker kapalıyken ve IP limiti dolunca emüle shell'e düşüldü.
+- Açık: Telnet sandbox'a bağlanmıyor (yalnızca SSH); gVisor bu makinede kurulu olmadığı için `runsc` ile test edilmedi; egress filtresi ve payload kotası (Faz 2) hâlâ açık.
+
+## 2026-12-17 — F adımı (izolasyon, en az yetki, TLS)
+
+- Standart modda da panel ve decoy ayrıldı:
+  - `honeypot-web`: yalnızca panel API'si; uid 65534, sıfır yetki, salt-okunur kök FS.
+  - `honeypot-decoys`: decoy'lar. Root başlar, volume'ları devralır (`ChownTree`), sonra `system.DropPrivileges` ile uid 65534'e düşer. Yalnızca NET_ADMIN ve NET_BIND_SERVICE kalır (ambient, iptables alt süreçleri de alır).
+  - LAN compose'u da aynı modele geçti.
+- DB rolü `honeypot_decoy` (`database/roles.go`), panel her açılışta migration sonunda oluşturup günceller (`HONEYPOT_DECOY_DB_PASSWORD`):
+  - events ve tty_recordings: yalnızca INSERT, okuma yalnızca `id` sütunu (RETURNING için).
+  - blacklist: SELECT, INSERT, UPDATE (otomatik ban); DELETE yok. Süresi dolan banları panel siliyor, decoy yok sayıyor.
+  - system_settings: RLS ile her satırı okuyabilir; yalnızca `orchestrator_running`, `orchestrator_state`, `breadcrumb_seed` ekleyebilir; yalnızca `orchestrator_running` güncelleyebilir.
+  - users, sessions, audit_logs, threat_intel_cache: erişim yok. DDL yok.
+  - Decoy düğümü `HONEYPOT_DB_MIGRATE=false` ile şemayı taşımıyor, panelin şemayı kurmasını 5 dakikaya kadar bekliyor.
+- SSH host anahtarları kalıcı: `tcp/hostkeys.go`, `HONEYPOT_STATE_DIR/ssh` altında RSA 3072, ECDSA P-256 ve Ed25519 (OpenSSH gibi üçü). `honeypot_state` volume'u.
+- Panel TLS: nginx 8443 TLS (1.2/1.3), düz port yalnızca yönlendiriyor. HSTS, CSP, X-Frame-Options, nosniff ve Referrer-Policy açık; çerez Secure.
+  - nginx config bir şablon (`PANEL_HTTPS_PORT`), /tmp'ye render ediliyor; render olmazsa konteyner başlamıyor.
+  - `setup.sh` kendinden imzalı sertifika (`certs/`) ve decoy DB şifresini üretiyor; `update.sh` ikisini de şart koşuyor.
+  - Google Fonts içe aktarması kaldırıldı: panel dışarıya istek atmıyor, sistem fontları kullanılıyor.
+- Gerçek Docker ile doğrulandı (izole `ftest` projesi):
+  - Decoy uid 65534, CapEff yalnızca 0x1400, NoNewPrivs 1; iptables mangle ve ban kuralları root olmadan uygulandı.
+  - Rol: olay silme, kullanıcı okuma, DDL ve izinsiz ayar yazma reddedildi.
+  - SSH oturumu, komutları ve TTY kaydı DB'ye düştü; host key restart sonrası aynı kaldı.
+  - Eski sürümden kalan root sahipli volume dosyaları devralındı.
+- Açık kalan: egress filtresi (decoy'un dışarı bağlantısı), payload disk kotası ve wget/curl hız sınırı Faz 2'de duruyor.
+
+## 2026-12-17 — D adımı (bot/insan sınıflandırması)
+
+- `web/classify.go`: IP başına puan, sınıf (human, likely_human, unknown, bot, scanner) ve gerekçeler.
+  - Sinyaller: yem kullanımı veya okunması, PTY yazma ritmi (tuş tuş ve tuşlar arası ortanca ms), komutlar arası ortanca bekleme, yalnızca exec, otomasyon kütüphanesi istemcisi (Go, paramiko, libssh...), şifre sayısı (spraying), giriş yapmadan yoklama veya exploit.
+  - Eşikler: ≥60 human, ≥25 likely_human, ≤-25 bot.
+- Yazma ritmi: TTYRecorder tuş ve satır parçalarını sayıyor; kayıt kaydedilirken `tty_input_profile` olayı atılıyor (oturum kimliği elle eklenerek).
+- API:
+  - `/api/attackers?class=real|all|human|...` filtresi ve `classes` sayıları.
+  - Satırlarda `class`, `class_score` ve `class_reasons` alanları.
+  - Profil yanıtı da sınıflandırılıyor.
+- Panel:
+  - Dashboard'un üstünde "Real attackers (last 24h)" paneli.
+  - Attackers listesi varsayılan olarak `real` filtresiyle açılıyor.
+  - Profilde "Person or bot?" bölümü.
+- Gerçek denemede insan, sprayer, betikli shell ve tarayıcı doğru ayrıldı (127.0.0.2–5).
+- Bilinen sınır: telnet satır modunda tuş ritmi yok; orada yalnızca bekleme süresi ve yem sinyalleri kullanılıyor.
+
+## 2026-12-17 — E adımı tamam (giriş kapısı, yemler, persona)
+
+- Ortak kimlik politikası: `services/credentials.go` ve `tcp/login.go`. SSH, Telnet ve FTP kullanıyor; MSSQL ve LDAP'ta yem kullanımı yalnızca işaretleniyor.
+  - "2. denemede her şifre" kuralı ve IP başına sayaçlar kaldırıldı.
+  - Telnet'te login(1) gibi bağlantı başına 3 deneme var.
+- Yemler: deploy, svc_backup ve dbadmin hesapları.
+  - Şifreler `system_settings.breadcrumb_seed` tohumundan HMAC ile türetiliyor.
+  - Yerleri: `/root/.bash_history`, `/var/www/html/.env`, `/home/ubuntu/notes.txt` ve FTP `backup.conf`.
+  - Olaylar: `breadcrumb_read` (oturumda dosya başına bir kez) ve `breadcrumb_used`. MITRE: T1552.001 ve T1078/T1021.
+- Ortam değişkenleri: `HONEYPOT_LOGIN_POLICY=weak|breadcrumb`, `HONEYPOT_WEAK_CREDENTIALS`.
+- SMB/NetBIOS:
+  - NTLM challenge her el sıkışmada rastgele, loglanan değer gönderilenle aynı.
+  - Server GUID hostname'den türetiliyor; profildeki sabitler silindi.
+- FTP dosyaları persona'ya uygun hale getirildi; Türkçe sabit içerik kaldırıldı.
+- Yem hesapları `/etc/passwd` ve `/etc/group`'ta var; `id` uid'yi oradan okuyor.
+
+## 2026-12-17 — E adımı, 1. parça (inandırıcı Linux shell)
+
+- SSH ve Telnet'teki Linux taklit shell'i tamamen yeniden yazıldı (`services/tcp/shell_*.go`):
+  - bash alt kümesi: tırnaklar, `$VAR`/`${VAR:-x}`/`$?`, `$(...)`, ters tırnak, `~`, glob, `|`, `;`, `&&`, `||`, `>`, `>>`, `<`, `2>`, `2>&1`, `&>`. Değişkenler bash'teki gibi komut anında açılıyor.
+  - ~120 komut (ls -la, ps aux, wget/curl, base64 -d, sh -c, crontab, sudo, history, help...).
+  - Persona tek yerden geliyor (hostname profilin SMB.Hostname'i, Ubuntu 22.04.3, 5.15.0-88, OpenSSH 8.9p1 banner'ıyla uyumlu). uname, hostname, /etc/hosts, /proc, MOTD, `last` birbiriyle tutarlı.
+- Sanal dosya sistemi: ortak salt-okunur taban ve saldırgan IP'si başına bir katman.
+  - Katman yeniden bağlanınca ve SSH↔Telnet arasında korunuyor.
+  - Sınırlar: IP başına 4 MiB / 2000 düğüm, en fazla 512 IP.
+- `bash -c`, kaynak gösterilen betik, `eval` ve `base64 -d | sh` ile çalışan iç komutlar ayrı `*_command` olayı olarak kaydediliyor (`mode:nested`, `via`). Etkileşimli komutlar `cwd` alanı taşıyor.
+- SSH exec: gerçek çıkış kodu, ayrı stderr kanalı, LF satır sonu.
+- Windows `help` çıktısı artık cmd.exe'ninki; "Supported commands" ifşası kalktı.
+- Sırada (E devamı):
+  - "ikinci denemede her şifre kabul" kuralı ve sabit NTLM challenge
+  - breadcrumb/honeytoken'lar (.bash_history, config dosyaları)
+
+## 2026-12-17 — C adımı (saldırgan sayfası)
+
+- Panelde yeni "Attackers" sayfası (`/attackers`, `/attackers/<ip>`): liste (pencere/sıralama/IP filtresi), profil (MITRE ATT&CK özeti, TI, SSH istemcileri/HASSH, şifreler, oturumlar → oynatıcı, tüm servislerde zaman çizelgesi).
+- MITRE etiketleme `frontend/src/lib/mitre.js` (komut ve olay kuralları, testli).
+- Saldırgan sorguları panelin kendi `web`/`orchestrator` olaylarını hariç tutuyor.
+- Kayıtta görülen inandırıcılık açıkları (sıradaki iş): taklit shell `&&`/`;` zincirlerini anlamıyor (`cd` argümanı sanıyor, prompt bozuluyor), `echo` yok.
+
+## 2026-12-17 — B adımı (TTY kaydı ve oynatma)
+
+- SSH shell/exec ve Telnet oturumları asciicast v2 olarak `tty_recordings` tablosuna (gzip, oturum başına ≤1 MiB) kaydediliyor; tuş vuruşları, silinen tuşlar ve pencere boyutu dahil.
+- SSH artık `exec` isteklerini de çalıştırıyor (`ssh host "cmd"`), `mode: exec` ile loglanıyor.
+- API: `/api/sessions/{id}/tty` (JSON) ve `?download=N` (.cast). Panel: olay çekmecesinde "Replay session" → terminal oynatıcı + tuş vuruşları + adımlar.
+- `/api/overview` ve analyze olayları artık `session_id` taşıyor. `vite.config.js` proxy hedefi `VITE_API_TARGET` ile değiştirilebilir.
+- Sıradaki: C (saldırgan sayfası).
+
+## 2026-12-17 — Yön değişikliği ve A adımı (oturum/saldırgan modeli)
+
+- Ürün hedefi: iç ağ + internet, bot değil gerçek saldırgan, saldırganı komut düzeyinde adım adım takip. Yeni sıra `docs/roadmap/ROADMAP.md` başında (A–G).
+- A tamam: her TCP bağlantısına `session_id` (events kolonu + kısmi indeks, CONCURRENTLY), `session_end` özet olayı, SSH istemci sürümü + HASSH (`ssh_client_fingerprint`), başarılı girişte kullanılan şifre.
+- Yeni API: `/api/attackers`, `/api/attackers/{ip}`, `/api/attackers/{ip}/timeline`, `/api/sessions/{id}`; `/api/events?session_id=`.
+- Kritik hata düzeltildi: SSH shell yalnızca `\n` ile satır bitiriyordu; gerçek interaktif istemci (`\r`) donuyor, hiçbir komut kaydedilmiyordu.
+- Sıradaki: B (TTY kaydı + replay), C (saldırgan sayfası — frontend henüz bu API'leri kullanmıyor).
+
+## 2026-12-17 — Dalga 1 commit'lendi
+
+- Değişiklik seti 6 commit'e bölündü (db, services, gofmt, deploy, frontend, docs); ara commit'lerin her biri tek başına derleniyor.
+- Aşağıdaki listede tamamlanan maddeler işaretlendi. Açık kalan: 2.1 (ölü `HTTPProfile`) ve 4.x özellik fikirleri.
+- Not: `config.DB` / `SIEM` / `SecretKey` ayarları tanımlı ama `main.go`'da henüz `ConnectWithOptions`'a bağlanmadı.
+
+## 2026-12-09 — Dalga 1 kapanış doğrulaması
+
+- Yeni dalga başlatılmadı; mevcut `fix/audit-hardening` değişiklik seti kapatılmaya devam edildi.
+- Go kaynakları `gofmt` ile biçimlendirildi; `go vet ./...` ve `go test -race ./...` geçti.
+- Frontend güvenlik testleri `npm test` komutuna bağlandı; 16 test geçti ve Vite üretim derlemesi doğrulandı.
+- Vite 8.4.2 ve güncel React eklentisine geçildi; kilit dosyası üretildi ve `npm audit` sonucu 0 açık.
+- Standart ve LAN Compose dosyaları zorunlu sırlar için geçici doğrulama değerleriyle başarıyla ayrıştırıldı.
+- `honeypot-web`, `honeypot-ti` ve `frontend` Compose imajları gerçek Docker derlemesinde başarıyla üretildi.
+- README'deki eski FastAPI/mikroservis ve `admin123` anlatımı güncel Go daemon'ı ve zorunlu ilk kurulum akışıyla düzeltildi.
+
 ### 📋 To-Do & Next Steps
 
 ### 🔍 Kapsamlı Kod Tabanı Denetim Raporu & Yapılacaklar Listesi (Full Exhaustive Audit & Actionable Tasks)
 
 #### **1. 🚨 Hatalar ve Performans/Kararlılık Riskleri (Bugs & Critical Fixes)**
-- [ ] **1.1. PostgreSQL `events` Tablosu İndeks Eksikliği (Database Query Bottleneck):**
+- [x] **1.1. PostgreSQL `events` Tablosu İndeks Eksikliği (Database Query Bottleneck):** ✅ (migrate.go)
   - **Dosya:** [database.go](file:///c:/Users/BERN/honeypot-orchestrator/backend/internal/database/database.go)
   - **Açıklama:** `events` tablosunda `timestamp`, `src_ip`, `service`, `event_type` sütunlarında veritabanı indeksleri bulunmuyor. Yoğun trafikte Dashboard, Timeline, Analyze ve Logs sorguları `Seq Scan` yaparak veritabanını ve Web API'yi yavaşlatıyor.
   - **Yapılacak:** `initSchema` fonksiyonu içerisine şu SQL indekslerini eklemek:
@@ -14,27 +246,27 @@
     - `CREATE INDEX IF NOT EXISTS idx_events_service ON events(service);`
     - `CREATE INDEX IF NOT EXISTS idx_events_event_type ON events(event_type);`
 
-- [ ] **1.2. PostgreSQL Bağlantı Havuzu (`pgxpool`) Konfigürasyonu (Connection Exhaustion):**
+- [x] **1.2. PostgreSQL Bağlantı Havuzu (`pgxpool`) Konfigürasyonu (Connection Exhaustion):** ✅ (ayrı ingest/API havuzu, config.DB)
   - **Dosya:** [database.go](file:///c:/Users/BERN/honeypot-orchestrator/backend/internal/database/database.go)
   - **Açıklama:** `Connect` fonksiyonunda `pgxpool.ParseConfig` sonrasında havuz sınırları (`MaxConns`, `MinConns`, `MaxConnIdleTime`) ayarlanmamış. Yoğun saldırıda varsayılan bağlantı limiti dolması durumunda sorgular kilitleniyor.
   - **Yapılacak:** `config.MaxConns = 50`, `config.MinConns = 5`, `config.MaxConnIdleTime = 30 * time.Minute` değerlerini atamak.
 
-- [ ] **1.3. Zamanı Geçmiş Oturumların Temizlenmemesi (Session Leak & DB Bloat):**
+- [x] **1.3. Zamanı Geçmiş Oturumların Temizlenmemesi (Session Leak & DB Bloat):** ✅ (server.go saatlik temizlik)
   - **Dosya:** [database.go](file:///c:/Users/BERN/honeypot-orchestrator/backend/internal/database/database.go) & [server.go](file:///c:/Users/BERN/honeypot-orchestrator/backend/internal/web/server.go)
   - **Açıklama:** `CleanupExpiredSessions` fonksiyonu `database.go` içerisinde mevcut ancak hiçbir yerel zamanlayıcı (ticker/cron) tarafından çalıştırılmıyor. Oturumlar veritabanında birikiyor.
   - **Yapılacak:** `server.go` veya `main.go` başlatılırken her 1 saatte bir `CleanupExpiredSessions(ctx)` çalıştıran arka plan goroutine'i başlatmak.
 
-- [ ] **1.4. FTP PASV Modu Veri Soketi Sızıntısı (FTP Passive Mode Socket Leak):**
+- [x] **1.4. FTP PASV Modu Veri Soketi Sızıntısı (FTP Passive Mode Socket Leak):** ✅ (ftp.go deadline + Close)
   - **Dosya:** [ftp.go](file:///c:/Users/BERN/honeypot-orchestrator/backend/internal/services/tcp/ftp.go#L291-L308)
   - **Açıklama:** İstemci `PASV` komutu gönderdiğinde yeni bir TCP dinleyicisi (`dataListener`) açılıyor. İstemci `PASV` dedikten sonra bağlantıyı kapatırsa veya hiç `LIST`/`RETR`/`STOR` atmadan ayrılırsa `dataListener` açık kalıyor ve port sızıntısı oluşuyor.
   - **Yapılacak:** `PASV` ile açılan `dataListener` için 30 saniyelik bir `SetReadDeadline` / `Accept` zamanaşımı koruması koymak ve istemci ayrıldığında `dataListener.Close()` çağrısını garantiye almak.
 
-- [ ] **1.5. HTTP Header Exploit & Payload Ayrıştırma Eksikliği (Header Exploits Missed):**
+- [x] **1.5. HTTP Header Exploit & Payload Ayrıştırma Eksikliği (Header Exploits Missed):** ✅ (http.go tüm başlıklar taranıyor)
   - **Dosya:** [http.go](file:///c:/Users/BERN/honeypot-orchestrator/backend/internal/services/tcp/http.go#L370-L425)
   - **Açıklama:** HTTP exploit parser sadece URL path, body ve `User-Agent` kontrolü yapıyor. `Referer`, `X-Api-Version`, `X-Forwarded-For` gibi başlıklara gömülü Log4j (`${jndi:...}`) veya Spring4Shell exploitlerini kaçırabiliyor.
   - **Yapılacak:** `http.go` içerisindeki payload parser'a tüm HTTP başlıklarını (`headers` haritası) tarayan genel döngüyü dahil etmek.
 
-- [ ] **1.6. Threat Intel `AbuseScore` Tip Esnekliği (Abuse Score Type Consistency):**
+- [x] **1.6. Threat Intel `AbuseScore` Tip Esnekliği (Abuse Score Type Consistency):** ✅ (AbuseScore *int)
   - **Dosya:** [ti.go](file:///c:/Users/BERN/honeypot-orchestrator/backend/internal/ti/ti.go#L26) & [enricher.go](file:///c:/Users/BERN/honeypot-orchestrator/backend/internal/ti/enricher.go)
   - **Açıklama:** `EnrichedAttacker.AbuseScore` alanı `interface{}` tutulduğu için JSON veya frontend tarafında tip uyumsuzluklarına yol açma potansiyeli taşıyor.
   - **Yapılacak:** `AbuseScore` alanını her durumda tam `int` (0-100) döndürecek şekilde tipikleştirip frontend ile %100 tip uyumlu yapmak.
@@ -47,7 +279,7 @@
   - **Açıklama:** HTTP servisi doğrudan gelişmiş FortiGate SSL-VPN emülasyonuna geçtiği için `profiles.go` içindeki `HTTPProfile` yapısı (`TemplateName`, `BodyHTML`, `Title`, `ServerHeader`) ölü durumdadır.
   - **Yapılacak:** `profiles.go` içindeki gereksiz `HTTPProfile` alanlarını temizlemek.
 
-- [ ] **2.2. SSH ve Telnet İçerisindeki %90 Kod Tekrarı (DRY Refactoring):**
+- [x] **2.2. SSH ve Telnet İçerisindeki %90 Kod Tekrarı (DRY Refactoring):** ✅ (mock_shell.go)
   - **Dosyalar:** [ssh.go](file:///c:/Users/BERN/honeypot-orchestrator/backend/internal/services/tcp/ssh.go) ve [telnet.go](file:///c:/Users/BERN/honeypot-orchestrator/backend/internal/services/tcp/telnet.go)
   - **Açıklama:** `executeMockCommand` (`whoami`, `cd`, `ls`, `cat`, `cat`, `ipconfig`, `systeminfo`, `wget`, `curl`), `resolveWindowsPath`, `resolveLinuxPath` ve `getMockFileContent` fonksiyonları her iki dosyada birebir aynı kodlar olarak kopyalanmıştır.
   - **Yapılacak:** Ortak bir `mock_shell.go` modülü oluşturup SSH ve Telnet servislerini bu ortak mock shell üzerinden çalıştırmak.
@@ -55,12 +287,12 @@
 ---
 
 #### **3. 🛡️ Eksik Korumalar ve Dayanıklılık (Robustness & Security)**
-- [ ] **3.1. Zararlı Dosya İndirme Boyut Sınırı (Malware Size Cap):**
+- [x] **3.1. Zararlı Dosya İndirme Boyut Sınırı (Malware Size Cap):** ✅ (wget/curl artık gerçek indirme yapmıyor (SSRF fix))
   - **Dosyalar:** [ssh.go](file:///c:/Users/BERN/honeypot-orchestrator/backend/internal/services/tcp/ssh.go#L440-L460) ve [telnet.go](file:///c:/Users/BERN/honeypot-orchestrator/backend/internal/services/tcp/telnet.go#L370-L390)
   - **Açıklama:** `wget` / `curl` simülasyonlarında dış URL'den indirilen dosyalar için maks dosya boyutu sınırı konulmamıştır. Saldırgan çok büyük dosya indirterek sunucunun belleğini tüketebilir.
   - **Yapılacak:** `io.LimitReader(resp.Body, 20*1024*1024)` ile maksimum 20 MB indirme sınırı koymak.
 
-- [ ] **3.2. Yönetici İşlem Günlüğü Tablosu (Audit Logging):**
+- [x] **3.2. Yönetici İşlem Günlüğü Tablosu (Audit Logging):** ✅ (audit_logs tablosu)
   - **Dosyalar:** [database.go](file:///c:/Users/BERN/honeypot-orchestrator/backend/internal/database/database.go) ve [management_handlers.go](file:///c:/Users/BERN/honeypot-orchestrator/backend/internal/web/management_handlers.go)
   - **Açıklama:** Yönetim panelinde profil değiştirme, IP engelleme/kaldırma ve kullanıcı/şifre güncellemelerini takip eden bir audit log tablosu eksik.
   - **Yapılacak:** `audit_logs` tablosu ekleyip yetkili admin işlemlerini bu tabloya kaydetmek.

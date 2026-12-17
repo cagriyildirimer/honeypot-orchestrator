@@ -18,8 +18,13 @@ import (
 
 type WinRMHoneypot struct {
 	baseService *services.BaseTCPService
-	profile     *profiles.HoneypotProfile
+	profile     services.ProfileHolder
 }
+
+// WinRM is a single-request HTTP decoy. Bound the complete request stream so
+// net/http's header parser cannot allocate indefinitely before the SOAP body
+// limit is applied.
+const winRMMaxRequestBytes = 24 * 1024
 
 func NewWinRMHoneypot(
 	name string,
@@ -29,9 +34,8 @@ func NewWinRMHoneypot(
 	ds *defense.DefenseSystem,
 	initialProfile *profiles.HoneypotProfile,
 ) *WinRMHoneypot {
-	w := &WinRMHoneypot{
-		profile: initialProfile,
-	}
+	w := &WinRMHoneypot{}
+	w.profile.Store(initialProfile)
 	w.baseService = services.NewBaseTCPService(name, host, port, el, ds, w.handleClient)
 	return w
 }
@@ -61,7 +65,7 @@ func (w *WinRMHoneypot) Stop() error {
 }
 
 func (w *WinRMHoneypot) SetProfile(prof *profiles.HoneypotProfile) {
-	w.profile = prof
+	w.profile.Store(prof)
 }
 
 func (w *WinRMHoneypot) handleClient(ctx context.Context, conn net.Conn) error {
@@ -78,7 +82,7 @@ func (w *WinRMHoneypot) handleClient(ctx context.Context, conn net.Conn) error {
 		"src_port": srcPort,
 	})
 
-	reader := bufio.NewReader(conn)
+	reader := bufio.NewReader(io.LimitReader(conn, winRMMaxRequestBytes))
 	for {
 		conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 		req, err := http.ReadRequest(reader)
@@ -88,10 +92,10 @@ func (w *WinRMHoneypot) handleClient(ctx context.Context, conn net.Conn) error {
 
 		w.baseService.LogEvent("winrm_request", map[string]interface{}{
 			"src_ip":     srcIP,
-			"src_port":    srcPort,
+			"src_port":   srcPort,
 			"method":     req.Method,
 			"uri":        req.URL.RequestURI(),
-			"user_agent":  req.UserAgent(),
+			"user_agent": req.UserAgent(),
 			"summary":    fmt.Sprintf("WinRM HTTP %s request to %s", req.Method, req.URL.Path),
 		})
 

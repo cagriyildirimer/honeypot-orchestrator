@@ -2,6 +2,8 @@ const h = React.createElement;
 const { useEffect, useState, useRef, useMemo } = React;
 import { DONUT_COLORS, TIMELINE_RANGES, parseEventTime, summarizeRangeLabel, buildSuspiciousOverview, buildRiskModel, timelineRangeConfig, formatTimelineBucketLabel, buildTimelineBuckets, smoothLinePath, buildTimelinePoints, buildTimelineAreaPath, timelineHitBox, usePolling } from '../utils.js';
 import { PageSkeleton, MetricCard, EventDrawer, GeoWorldMap, ThreatIntelPanel } from './Core.js';
+import { ErrorBoundary } from './ErrorBoundary.js';
+import { RealAttackersPanel } from './Attackers.js';
 export function DashboardPage(props) {
   const [payload, setPayload] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -97,8 +99,9 @@ export function DashboardPage(props) {
       h(MetricCard, { label: "Suspicious Events", value: String(suspiciousEvents), note: "Events with a source IP address." }),
       h(MetricCard, { label: "Total Events", value: String(totalEvents), note: "All recent events in the overview." }),
       h(MetricCard, { label: "Running Services", value: String(runningServices), note: `${runningServices} of ${services.length} listeners online.` }),
-      h(MetricCard, { label: "Active Profile", value: profile ? window.text(profile.display_name) : "-", note: "Currently applied persona." })
+      h(MetricCard, { label: "Active Profile", animate: false, value: profile ? window.text(profile.display_name) : "-", note: "Currently applied persona." })
     ),
+    h(RealAttackersPanel, null),
     h(
       "section",
       { className: "panel geo-map-panel" },
@@ -140,7 +143,7 @@ export function DashboardPage(props) {
             )
           )
         ),
-        h(GeoWorldMap, { markers: stats.geo_markers || [] })
+        h(ErrorBoundary, { scope: "panel", title: "Attack map could not be displayed" }, h(GeoWorldMap, { markers: stats.geo_markers || [] }))
       )
     ),
 

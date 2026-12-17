@@ -3,8 +3,15 @@ __pycache__/
 logs/*.jsonl
 logs/*.json
 
-# Environment variables
+# Environment variables / secrets (only the template is tracked)
 .env
+.env.*
+!.env.example
+*.env
+*.env.bak
+
+# Backups produced by scripts/update.sh (DB dumps and .env copies contain secrets)
+backups/
 
 # Databases
 *.db
@@ -20,3 +27,6 @@ backend/honeypot-daemon.exe
 *.exe
 *.test
 *.prof
+
+# Panel TLS key pair created by setup.sh
+certs/

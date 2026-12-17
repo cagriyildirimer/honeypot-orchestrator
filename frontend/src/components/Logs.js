@@ -198,7 +198,7 @@ export function LogsPage(props) {
       { className: "metric-grid compact-metrics", "aria-label": "Log metrics" },
       h(MetricCard, { label: "Suspicious Events", value: String(suspiciousEvents), note: "Events with a source IP address." }),
       h(MetricCard, { label: "Total Events", value: String(totalEvents), note: "All recent events in the log overview." }),
-      h(MetricCard, { label: "Most Suspicious IP", value: suspiciousOverview.topIp ? suspiciousOverview.topIp.ip : "-", note: suspiciousOverview.topIp ? `${suspiciousOverview.topIp.count} requests in the last 24 hours` : "No source IP activity in the last 24 hours" })
+      h(MetricCard, { label: "Most Suspicious IP", animate: false, value: suspiciousOverview.topIp ? suspiciousOverview.topIp.ip : "-", note: suspiciousOverview.topIp ? `${suspiciousOverview.topIp.count} requests in the last 24 hours` : "No source IP activity in the last 24 hours" })
     ),
     h(
       "section",

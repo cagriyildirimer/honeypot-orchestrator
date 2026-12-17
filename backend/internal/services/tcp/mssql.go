@@ -1,19 +1,19 @@
 package tcp
 
 import (
-	"honeypot-orchestrator/backend/internal/profiles"
 	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
+	"honeypot-orchestrator/backend/internal/profiles"
 	"io"
 	"net"
 	"strings"
 	"time"
 
 	"honeypot-orchestrator/backend/internal/defense"
-	"honeypot-orchestrator/backend/internal/services"
 	"honeypot-orchestrator/backend/internal/logger"
+	"honeypot-orchestrator/backend/internal/services"
 )
 
 type MSSQLHoneypot struct {
@@ -201,6 +201,7 @@ func (m *MSSQLHoneypot) handleClient(ctx context.Context, conn net.Conn) error {
 			"database_name":   databaseName,
 			"summary":         fmt.Sprintf("MSSQL failed login attempt for user '%s' (Host: %s)", username, clientHostname),
 		})
+		noteBreadcrumb(m.baseService, "MSSQL", "", srcIP, srcPort, username, password)
 
 		errResp := buildLoginErrorResponse(username, usesTds72)
 		_ = writeTdsPacket(conn, 0x04, errResp)

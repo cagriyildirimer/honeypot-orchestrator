@@ -25,6 +25,7 @@ document.addEventListener('mouseout', (e) => {
 
 export const NAV_ITEMS = [
   { key: "dashboard", label: "Dashboard", path: "/dashboard" },
+  { key: "attackers", label: "Attackers", path: "/attackers" },
   { key: "analyze", label: "Analyze", path: "/analyze" },
   { key: "profiles", label: "Profiles", path: "/profiles" },
   { key: "live", label: "Live Activity", path: "/live" },
@@ -117,6 +118,9 @@ export function pathToPage(pathname) {
   }
   if (pathname === "/analyze") {
     return "analyze";
+  }
+  if (pathname === "/attackers" || pathname.startsWith("/attackers/")) {
+    return "attackers";
   }
   if (pathname === "/live") {
     return "live";

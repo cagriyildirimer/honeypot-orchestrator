@@ -3,6 +3,7 @@ package services
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -10,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 
 	"honeypot-orchestrator/backend/internal/config"
 	"honeypot-orchestrator/backend/internal/database"
@@ -19,26 +22,52 @@ import (
 	"honeypot-orchestrator/backend/internal/system"
 )
 
+// settingsStore is the part of the database the orchestrator needs.
+type settingsStore interface {
+	GetSystemSetting(ctx context.Context, key string) (string, error)
+	SaveSystemSetting(ctx context.Context, key, value string) error
+}
+
+const (
+	// desiredStateKey holds what the admin asked for (profile + overrides).
+	// It is only written by SetProfile / ToggleService.
+	desiredStateKey = "orchestrator_state"
+	// runningStateKey holds what the decoy node actually runs. It is only
+	// written by the decoy node. Keeping the two apart stops the decoy node
+	// from overwriting a profile change made from the web container with a
+	// stale copy (LAN mode runs them in different containers).
+	runningStateKey = "orchestrator_running"
+
+	syncInterval = 10 * time.Second
+	dbTimeout    = 3 * time.Second
+)
+
 type Orchestrator struct {
-	db            *database.DB
+	db            settingsStore
 	config        *config.AppConfig
 	logger        *logger.EventLogger
 	defense       *defense.DefenseSystem
 	services      map[string]HoneypotService
-	mangler       system.PacketMangler
 	activeProfile string
 	overrides     map[string]bool
+	lastReported  string
+	decoyNode     bool
 	mu            sync.Mutex
 	ctx           context.Context
 	cancel        context.CancelFunc
 	wg            sync.WaitGroup
 	startedAt     time.Time
+
+	// applyNetwork applies firewall / fingerprint settings; replaced in tests.
+	applyNetwork func(profileName string, ports []system.PortProto)
 }
 
 type DBState struct {
 	ActiveProfile    string          `json:"active_profile"`
 	ServiceOverrides map[string]bool `json:"service_overrides"`
-	RunningServices  []string        `json:"running_services"`
+	// RunningServices is only read for backwards compatibility with state
+	// written by older versions; see runningStateKey.
+	RunningServices []string `json:"running_services,omitempty"`
 }
 
 func NewOrchestrator(
@@ -53,24 +82,24 @@ func NewOrchestrator(
 		logger:        el,
 		defense:       ds,
 		services:      make(map[string]HoneypotService),
-		mangler:       system.NewPacketMangler(1),
 		activeProfile: cfg.Profile,
 		overrides:     make(map[string]bool),
 		startedAt:     time.Now(),
+		decoyNode:     os.Getenv("HONEYPOT_DECOYS_ENABLED") != "false",
+	}
+	o.applyNetwork = func(profileName string, ports []system.PortProto) {
+		system.ApplyProfileNetworkSettings(profileName, o.logger, ports, o.config.Web.Port, o.config.Web.Enabled)
+	}
+	if externalFirewall() {
+		// The pod's firewall guard follows orchestrator_running itself.
+		o.applyNetwork = func(string, []system.PortProto) {}
 	}
 
 	// Initialize all possible services (in stopped state)
 	prof := profiles.GetProfile(o.activeProfile)
 
 	for name, c := range cfg.Services {
-		tmpl := name
-		for _, prefix := range []string{"http_", "telnet_", "ssh_", "ftp_", "rdp_", "dns_", "ldaps_", "llmnr_", "nbtnns_", "netbios_", "rpc_", "ldap_", "mssql_", "smb_", "winrm_"} {
-			if strings.HasPrefix(name, prefix) {
-				tmpl = prefix[:len(prefix)-1]
-				break
-			}
-		}
-
+		tmpl := serviceTemplate(name)
 		if factory, ok := Registry[tmpl]; ok {
 			o.services[name] = factory(name, c.Host, c.Port, el, ds, prof)
 		} else {
@@ -81,37 +110,52 @@ func NewOrchestrator(
 	return o
 }
 
+var servicePrefixes = []string{"http_", "telnet_", "ssh_", "ftp_", "rdp_", "dns_", "ldaps_", "llmnr_", "nbtnns_", "netbios_", "rpc_", "ldap_", "mssql_", "smb_", "winrm_"}
+
+func serviceTemplate(name string) string {
+	for _, prefix := range servicePrefixes {
+		if strings.HasPrefix(name, prefix) {
+			return prefix[:len(prefix)-1]
+		}
+	}
+	return name
+}
+
 func (o *Orchestrator) Start(ctx context.Context) error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 
 	o.ctx, o.cancel = context.WithCancel(ctx)
 
-	if os.Getenv("HONEYPOT_DECOYS_ENABLED") == "false" {
+	if !o.decoyNode {
 		log.Println("[ORCHESTRATOR] Running in Web-only mode. Decoy services disabled.")
 		return nil
 	}
 
-	o.mangler.Start()
-
-	// Initial load state from DB or set default config state
-	initialState, err := o.getDBState(o.ctx)
-	if err != nil {
-		initialState = DBState{
-			ActiveProfile:    "empty",
-			ServiceOverrides: make(map[string]bool),
-			RunningServices:  []string{},
+	dbCtx, cancel := context.WithTimeout(o.ctx, dbTimeout)
+	state, err := o.getDBState(dbCtx)
+	cancel()
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		// First start: seed the desired state from config (HONEYPOT_PROFILE).
+		name := o.config.Profile
+		if profiles.GetProfile(name) == nil {
+			name = "empty"
 		}
-		// Write initial state to DB
-		stateBytes, _ := json.Marshal(initialState)
-		o.db.SaveSystemSetting(o.ctx, "orchestrator_state", string(stateBytes))
+		state = DBState{ActiveProfile: name, ServiceOverrides: map[string]bool{}}
+		if err := o.saveDesiredState(o.ctx, state); err != nil {
+			log.Printf("[ORCHESTRATOR] Failed to seed orchestrator state: %v\n", err)
+		}
+	case err != nil:
+		// A transient DB error must not wipe the admin's chosen profile:
+		// run the config profile now and let syncLoop pick up the real state.
+		log.Printf("[ORCHESTRATOR] Could not read orchestrator state (%v); starting with config profile %q.\n", err, o.config.Profile)
+		state = DBState{ActiveProfile: o.config.Profile, ServiceOverrides: map[string]bool{}}
 	}
 
-	o.activeProfile = initialState.ActiveProfile
-	o.overrides = initialState.ServiceOverrides
-
-	// Apply initial profile configuration
-	o.applyState(o.ctx, initialState.ActiveProfile, initialState.ServiceOverrides)
+	o.activeProfile = state.ActiveProfile
+	o.overrides = state.ServiceOverrides
+	o.applyState(state.ActiveProfile, state.ServiceOverrides)
 
 	o.wg.Add(1)
 	go o.syncLoop()
@@ -119,29 +163,41 @@ func (o *Orchestrator) Start(ctx context.Context) error {
 	return nil
 }
 
+// Stop cancels the sync loop and stops every service. The loop is waited for
+// without holding o.mu: it takes o.mu itself, and waiting for it while
+// holding the lock used to deadlock shutdown.
 func (o *Orchestrator) Stop() error {
 	o.mu.Lock()
-	defer o.mu.Unlock()
+	cancel := o.cancel
+	o.mu.Unlock()
 
-	if o.cancel != nil {
-		o.cancel()
+	if cancel != nil {
+		cancel()
 	}
 	o.wg.Wait()
 
-	if os.Getenv("HONEYPOT_DECOYS_ENABLED") == "false" {
+	if !o.decoyNode {
 		return nil
 	}
 
-	o.mangler.Stop()
-	system.CleanupFirewall()
+	o.mu.Lock()
+	defer o.mu.Unlock()
 
-	// Stop all running services
+	var wg sync.WaitGroup
 	for _, svc := range o.services {
 		if svc.IsRunning() {
-			svc.Stop()
+			wg.Add(1)
+			go func(svc HoneypotService) {
+				defer wg.Done()
+				svc.Stop()
+			}(svc)
 		}
 	}
+	wg.Wait()
 
+	if !externalFirewall() {
+		system.CleanupFirewall()
+	}
 	return nil
 }
 
@@ -149,39 +205,27 @@ func (o *Orchestrator) Uptime() time.Duration {
 	return time.Since(o.startedAt)
 }
 
+// SetProfile records a new desired profile (clearing overrides) and, on the
+// decoy node, applies it right away. ctx only bounds the database calls; the
+// services themselves live as long as the orchestrator, not the request.
 func (o *Orchestrator) SetProfile(ctx context.Context, name string) error {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-
-	prof := profiles.GetProfile(name)
-	if prof == nil {
+	if profiles.GetProfile(name) == nil {
 		return fmt.Errorf("unknown profile: %s", name)
 	}
 
-	state, err := o.getDBState(ctx)
-	if err != nil {
-		state = DBState{}
-	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
 
-	state.ActiveProfile = name
-	state.ServiceOverrides = make(map[string]bool) // Clear overrides on profile change
-
-	stateBytes, err := json.Marshal(state)
-	if err != nil {
+	state := DBState{ActiveProfile: name, ServiceOverrides: map[string]bool{}}
+	if err := o.saveDesiredState(ctx, state); err != nil {
 		return err
 	}
 
-	if err := o.db.SaveSystemSetting(ctx, "orchestrator_state", string(stateBytes)); err != nil {
-		return err
-	}
-
-	// Hot reload state
 	o.activeProfile = name
 	o.overrides = state.ServiceOverrides
-	if os.Getenv("HONEYPOT_DECOYS_ENABLED") != "false" {
-		o.applyState(ctx, name, state.ServiceOverrides)
+	if o.decoyNode {
+		o.applyState(name, state.ServiceOverrides)
 	}
-
 	return nil
 }
 
@@ -193,39 +237,37 @@ func (o *Orchestrator) ToggleService(ctx context.Context, name string, enabled b
 		return false
 	}
 
+	// Read-modify-write against the DB so a toggle made on another node
+	// (LAN mode: web vs decoys) is not lost.
 	state, err := o.getDBState(ctx)
 	if err != nil {
-		state = DBState{
-			ActiveProfile:    o.activeProfile,
-			ServiceOverrides: make(map[string]bool),
-		}
-	}
-
-	if state.ServiceOverrides == nil {
-		state.ServiceOverrides = make(map[string]bool)
+		state = DBState{ActiveProfile: o.activeProfile, ServiceOverrides: copyOverrides(o.overrides)}
 	}
 	state.ServiceOverrides[name] = enabled
+	state.RunningServices = nil
 
-	stateBytes, err := json.Marshal(state)
-	if err != nil {
+	if err := o.saveDesiredState(ctx, state); err != nil {
 		return false
 	}
 
-	if err := o.db.SaveSystemSetting(ctx, "orchestrator_state", string(stateBytes)); err != nil {
-		return false
-	}
-
-	// Hot reload state
+	o.activeProfile = state.ActiveProfile
 	o.overrides = state.ServiceOverrides
-	if os.Getenv("HONEYPOT_DECOYS_ENABLED") != "false" {
-		o.applyState(ctx, o.activeProfile, state.ServiceOverrides)
+	if o.decoyNode {
+		o.applyState(state.ActiveProfile, state.ServiceOverrides)
 	}
-
 	return true
 }
 
+func copyOverrides(m map[string]bool) map[string]bool {
+	out := make(map[string]bool, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
 func (o *Orchestrator) getDBState(ctx context.Context) (DBState, error) {
-	val, err := o.db.GetSystemSetting(ctx, "orchestrator_state")
+	val, err := o.db.GetSystemSetting(ctx, desiredStateKey)
 	if err != nil {
 		return DBState{}, err
 	}
@@ -238,14 +280,56 @@ func (o *Orchestrator) getDBState(ctx context.Context) (DBState, error) {
 	if state.ServiceOverrides == nil {
 		state.ServiceOverrides = make(map[string]bool)
 	}
-	if state.RunningServices == nil {
-		state.RunningServices = []string{}
-	}
-
 	return state, nil
 }
 
-func (o *Orchestrator) applyState(ctx context.Context, profileName string, overrides map[string]bool) {
+func (o *Orchestrator) saveDesiredState(ctx context.Context, state DBState) error {
+	state.RunningServices = nil
+	b, err := json.Marshal(state)
+	if err != nil {
+		return err
+	}
+	return o.db.SaveSystemSetting(ctx, desiredStateKey, string(b))
+}
+
+// readRunningServices returns the services the decoy node reported as
+// running, falling back to the legacy field inside the desired state.
+func (o *Orchestrator) readRunningServices(ctx context.Context) ([]string, bool) {
+	if val, err := o.db.GetSystemSetting(ctx, runningStateKey); err == nil {
+		var list []string
+		if json.Unmarshal([]byte(val), &list) == nil {
+			return list, true
+		}
+	}
+	if state, err := o.getDBState(ctx); err == nil && state.RunningServices != nil {
+		return state.RunningServices, true
+	}
+	return nil, false
+}
+
+// reportRunning writes the running list if it changed. Caller holds o.mu.
+func (o *Orchestrator) reportRunning(running []string) {
+	sort.Strings(running)
+	if running == nil {
+		running = []string{}
+	}
+	b, _ := json.Marshal(running)
+	if string(b) == o.lastReported {
+		return
+	}
+	ctx, cancel := context.WithTimeout(o.ctx, dbTimeout)
+	defer cancel()
+	if err := o.db.SaveSystemSetting(ctx, runningStateKey, string(b)); err != nil {
+		log.Printf("[ORCHESTRATOR] Failed to report running services: %v\n", err)
+		return
+	}
+	o.lastReported = string(b)
+}
+
+// applyState converges the running services onto the given profile and
+// overrides. Caller holds o.mu. Services are always started with the
+// orchestrator's own context so they are not tied to an HTTP request.
+func (o *Orchestrator) applyState(profileName string, overrides map[string]bool) {
 	prof := profiles.GetProfile(profileName)
 	if prof == nil {
 		prof = profiles.GetProfile("empty")
@@ -289,7 +373,7 @@ func (o *Orchestrator) applyState(ctx context.Context, profileName string, overr
 		if svc, ok := o.services[name]; ok {
 			if !svc.IsRunning() {
 				log.Printf("[ORCHESTRATOR] Starting service %s on port %d...\n", name, svc.Port())
-				if err := svc.Start(ctx); err != nil {
+				if err := svc.Start(o.ctx); err != nil {
 					log.Printf("[ORCHESTRATOR] Error starting service %s: %v\n", name, err)
 				}
 			}
@@ -298,16 +382,8 @@ func (o *Orchestrator) applyState(ctx context.Context, profileName string, overr
 			}
 		}
 	}
-
-	// Save updated DB state
-	state := DBState{
-		ActiveProfile:    profileName,
-		ServiceOverrides: overrides,
-		RunningServices:  runningList,
-	}
-	if stateBytes, err := json.Marshal(state); err == nil {
-		o.db.SaveSystemSetting(ctx, "orchestrator_state", string(stateBytes))
-	}
+	sort.Strings(runningList)
+	o.reportRunning(append([]string(nil), runningList...))
 
 	// Update network parameters & firewall based on running ports
 	var activePorts []system.PortProto
@@ -319,9 +395,7 @@ func (o *Orchestrator) applyState(ctx context.Context, profileName string, overr
 			})
 		}
 	}
-
-	system.ApplyProfileNetworkSettings(profileName, o.logger, activePorts, o.config.Web.Port, o.config.Web.Enabled)
-	o.mangler.SetProfile(profileName)
+	o.applyNetwork(profileName, activePorts)
 
 	// Log orchestrator profile change
 	o.logger.Log(map[string]interface{}{
@@ -335,79 +409,66 @@ func (o *Orchestrator) applyState(ctx context.Context, profileName string, overr
 
 func (o *Orchestrator) syncLoop() {
 	defer o.wg.Done()
-	defer func() {
-		if r := recover(); r != nil {
-			log.Printf("[ORCHESTRATOR] Panic recovered in syncLoop: %v\n", r)
-		}
-	}()
 
-	ticker := time.NewTicker(10 * time.Second)
+	ticker := time.NewTicker(syncInterval)
 	defer ticker.Stop()
-
-	lastProfile := o.activeProfile
-	initialOverridesBytes, _ := json.Marshal(o.overrides)
-	lastOverridesJson := string(initialOverridesBytes)
 
 	for {
 		select {
 		case <-o.ctx.Done():
 			return
 		case <-ticker.C:
-			dbCtx, dbCancel := context.WithTimeout(context.Background(), 3*time.Second)
-			state, err := o.getDBState(dbCtx)
-			dbCancel()
-			if err != nil {
-				continue
-			}
-
-			overridesBytes, _ := json.Marshal(state.ServiceOverrides)
-			overridesJson := string(overridesBytes)
-
-			// Detect database change
-			if state.ActiveProfile != lastProfile || overridesJson != lastOverridesJson {
-				log.Printf("[ORCHESTRATOR] DB Sync Loop detected state change (Profile: %s, Overrides: %s)\n", state.ActiveProfile, overridesJson)
-				o.mu.Lock()
-				o.activeProfile = state.ActiveProfile
-				o.overrides = state.ServiceOverrides
-				o.applyState(o.ctx, state.ActiveProfile, state.ServiceOverrides)
-				o.mu.Unlock()
-
-				lastProfile = state.ActiveProfile
-				lastOverridesJson = overridesJson
-			}
-
-			// Report currently running services list back to DB if changed
-			var currentRunning []string
-			o.mu.Lock()
-			for name, svc := range o.services {
-				if svc.IsRunning() {
-					currentRunning = append(currentRunning, name)
-				}
-			}
-
-			// Compare running lists
-			equals := len(currentRunning) == len(state.RunningServices)
-			if equals {
-				runningMap := make(map[string]bool)
-				for _, r := range state.RunningServices {
-					runningMap[r] = true
-				}
-				for _, r := range currentRunning {
-					if !runningMap[r] {
-						equals = false
-						break
-					}
-				}
-			}
-
-			if !equals {
-				state.RunningServices = currentRunning
-				stateBytes, _ := json.Marshal(state)
-				o.db.SaveSystemSetting(o.ctx, "orchestrator_state", string(stateBytes))
-			}
-			o.mu.Unlock()
+			o.syncOnce()
 		}
 	}
+}
+
+// syncOnce picks up desired-state changes made by another node and reports
+// the running services. Reading and applying happen under o.mu, so a state
+// read here can never be older than one applied by SetProfile/ToggleService.
+func (o *Orchestrator) syncOnce() {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("[ORCHESTRATOR] Panic recovered in syncLoop: %v\n", r)
+		}
+	}()
+
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.ctx.Err() != nil {
+		return
+	}
+
+	dbCtx, cancel := context.WithTimeout(o.ctx, dbTimeout)
+	state, err := o.getDBState(dbCtx)
+	cancel()
+	if err == nil && (state.ActiveProfile != o.activeProfile || !sameOverrides(state.ServiceOverrides, o.overrides)) {
+		log.Printf("[ORCHESTRATOR] Desired state changed in DB (profile %s, overrides %v)\n", state.ActiveProfile, state.ServiceOverrides)
+		o.activeProfile = state.ActiveProfile
+		o.overrides = state.ServiceOverrides
+		o.applyState(state.ActiveProfile, state.ServiceOverrides)
+		return
+	}
+
+	var running []string
+	for name, svc := range o.services {
+		if svc.IsRunning() {
+			running = append(running, name)
+		}
+	}
+	o.reportRunning(running)
+}
+
+func sameOverrides(a, b map[string]bool) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if bv, ok := b[k]; !ok || bv != v {
+			return false
+		}
+	}
+	return true
 }
 
 // ServiceStatus matches the frontend API structure requirements
@@ -423,15 +484,18 @@ type WebServiceStatus struct {
 
 func (o *Orchestrator) GetServicesStatus(displayHost string) []WebServiceStatus {
 	// Read state from database to get latest active profile and overrides
-	state, err := o.getDBState(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), dbTimeout)
+	defer cancel()
+	state, err := o.getDBState(ctx)
 	var activeProfile string
 	var overrides map[string]bool
 	runningMap := make(map[string]bool)
+	reported, haveReport := o.readRunningServices(ctx)
 
 	if err == nil {
 		activeProfile = state.ActiveProfile
 		overrides = state.ServiceOverrides
-		for _, s := range state.RunningServices {
+		for _, s := range reported {
 			runningMap[s] = true
 		}
 	} else {
@@ -449,7 +513,7 @@ func (o *Orchestrator) GetServicesStatus(displayHost string) []WebServiceStatus 
 		overrides = o.overrides
 	}
 
-	isDecoyNode := os.Getenv("HONEYPOT_DECOYS_ENABLED") != "false"
+	isDecoyNode := o.decoyNode
 
 	// Always sync live running status from registered services if decoys are locally running
 	if isDecoyNode {
@@ -463,7 +527,7 @@ func (o *Orchestrator) GetServicesStatus(displayHost string) []WebServiceStatus 
 	} else {
 		// If running in Web-only API mode (macvlan/multi-container LAN), and DB had no runningServices list yet,
 		// default target services of the active profile to running
-		if len(state.RunningServices) == 0 {
+		if !haveReport {
 			prof := profiles.GetProfile(activeProfile)
 			if prof != nil {
 				for _, s := range prof.Services {
@@ -519,13 +583,7 @@ func (o *Orchestrator) GetServicesStatus(displayHost string) []WebServiceStatus 
 			continue
 		}
 
-		tmpl := name
-		for _, prefix := range []string{"http_", "telnet_", "ssh_", "ftp_", "rdp_", "dns_", "ldaps_", "llmnr_", "nbtnns_", "netbios_", "rpc_", "ldap_", "mssql_", "smb_", "winrm_"} {
-			if strings.HasPrefix(name, prefix) {
-				tmpl = prefix[:len(prefix)-1]
-				break
-			}
-		}
+		tmpl := serviceTemplate(name)
 
 		enabled := false
 		if cfg, ok := o.config.Services[name]; ok {
@@ -557,3 +615,7 @@ func (b *BaseTCPService) PortNameHost() string {
 func (b *BaseUDPService) PortNameHost() string {
 	return b.host
 }
+
+// externalFirewall: iptables are managed by the decoy pod's firewall guard
+// (HONEYPOT_FIREWALL=external), not by this process.
+func externalFirewall() bool { return os.Getenv("HONEYPOT_FIREWALL") == "external" }

@@ -6,23 +6,21 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"net"
-	"os"
+	"net/netip"
 	"strings"
-	"sync"
 	"time"
 
 	"honeypot-orchestrator/backend/internal/defense"
-	"honeypot-orchestrator/backend/internal/services"
 	"honeypot-orchestrator/backend/internal/logger"
 	"honeypot-orchestrator/backend/internal/profiles"
+	"honeypot-orchestrator/backend/internal/services"
 )
 
 type FTPHoneypot struct {
 	baseService *services.BaseTCPService
-	profile     *profiles.HoneypotProfile
-	attempts    map[string]int
-	attemptsMu  sync.Mutex
+	profile     services.ProfileHolder
 }
 
 func NewFTPHoneypot(
@@ -33,10 +31,8 @@ func NewFTPHoneypot(
 	ds *defense.DefenseSystem,
 	initialProfile *profiles.HoneypotProfile,
 ) *FTPHoneypot {
-	f := &FTPHoneypot{
-		profile:  initialProfile,
-		attempts: make(map[string]int),
-	}
+	f := &FTPHoneypot{}
+	f.profile.Store(initialProfile)
 
 	f.baseService = services.NewBaseTCPService(name, host, port, el, ds, f.handleClient)
 	return f
@@ -67,7 +63,7 @@ func (f *FTPHoneypot) Stop() error {
 }
 
 func (f *FTPHoneypot) SetProfile(prof *profiles.HoneypotProfile) {
-	f.profile = prof
+	f.profile.Store(prof)
 }
 
 func (f *FTPHoneypot) getDataConnection(activeAddr string, dataListener net.Listener) (net.Conn, error) {
@@ -99,6 +95,7 @@ func (f *FTPHoneypot) handleClient(ctx context.Context, conn net.Conn) error {
 	}
 	srcIP := tcpAddr.IP.String()
 	srcPort := tcpAddr.Port
+	prof := f.profile.Load()
 
 	f.baseService.LogEvent("connection", map[string]interface{}{
 		"src_ip":   srcIP,
@@ -106,7 +103,7 @@ func (f *FTPHoneypot) handleClient(ctx context.Context, conn net.Conn) error {
 	})
 
 	reader := bufio.NewReader(conn)
-	ftpProf := f.profile.FTP
+	ftpProf := prof.FTP
 
 	conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 	if _, err := conn.Write([]byte(ftpProf.Banner)); err != nil {
@@ -126,7 +123,7 @@ func (f *FTPHoneypot) handleClient(ctx context.Context, conn net.Conn) error {
 
 	for {
 		conn.SetReadDeadline(time.Now().Add(120 * time.Second))
-		line, err := reader.ReadString('\n')
+		line, err := readLimitedLine(reader, maxLineLen)
 		if err != nil {
 			return err
 		}
@@ -145,7 +142,7 @@ func (f *FTPHoneypot) handleClient(ctx context.Context, conn net.Conn) error {
 		f.baseService.LogEvent("ftp_command", map[string]interface{}{
 			"src_ip":   srcIP,
 			"src_port": srcPort,
-			"profile":  f.profile.Name,
+			"profile":  prof.Name,
 			"command":  command,
 			"argument": argument,
 			"summary":  "FTP " + command,
@@ -159,25 +156,11 @@ func (f *FTPHoneypot) handleClient(ctx context.Context, conn net.Conn) error {
 				return err
 			}
 		} else if command == "PASS" {
-			f.attemptsMu.Lock()
-			f.attempts[srcIP]++
-			count := f.attempts[srcIP]
-			f.attemptsMu.Unlock()
-
-			f.baseService.LogEvent("login_attempt", map[string]interface{}{
-				"src_ip":   srcIP,
-				"src_port": srcPort,
-				"profile":  f.profile.Name,
-				"username": username,
-				"password": argument,
-				"summary":  fmt.Sprintf("FTP login attempt for %s (attempt %d)", username, count),
-			})
-
-			if count >= 2 && len(strings.TrimSpace(username)) > 0 && len(strings.TrimSpace(argument)) > 0 {
+			if checkLogin(f.baseService, "FTP", prof.Name, srcIP, srcPort, username, argument).Accepted {
 				f.baseService.LogEvent("login_success", map[string]interface{}{
 					"src_ip":   srcIP,
 					"src_port": srcPort,
-					"profile":  f.profile.Name,
+					"profile":  prof.Name,
 					"username": username,
 					"summary":  fmt.Sprintf("FTP Authentication succeeded for user '%s'", username),
 				})
@@ -197,7 +180,7 @@ func (f *FTPHoneypot) handleClient(ctx context.Context, conn net.Conn) error {
 			_, _ = conn.Write([]byte("215 UNIX Type: L8\r\n"))
 		} else if command == "FEAT" {
 			var featResponse string
-			if strings.Contains(f.profile.Name, "windows") {
+			if strings.Contains(prof.Name, "windows") {
 				featResponse = "211-Extended features supported:\r\n" +
 					" LANG EN*\r\n" +
 					" UTF8\r\n" +
@@ -233,11 +216,8 @@ func (f *FTPHoneypot) handleClient(ctx context.Context, conn net.Conn) error {
 				_, _ = conn.Write([]byte("530 Please login with USER and PASS.\r\n"))
 				continue
 			}
-			argLower := strings.ToLower(argument)
-			if strings.HasSuffix(argLower, "notes.txt") {
-				_, _ = conn.Write([]byte("213 120\r\n"))
-			} else if strings.HasSuffix(argLower, "todo.txt") {
-				_, _ = conn.Write([]byte("213 150\r\n"))
+			if file, ok := ftpLookup(argument); ok {
+				_, _ = conn.Write([]byte(fmt.Sprintf("213 %d\r\n", len(file.content))))
 			} else {
 				_, _ = conn.Write([]byte("550 File not found.\r\n"))
 			}
@@ -246,9 +226,8 @@ func (f *FTPHoneypot) handleClient(ctx context.Context, conn net.Conn) error {
 				_, _ = conn.Write([]byte("530 Please login with USER and PASS.\r\n"))
 				continue
 			}
-			argLower := strings.ToLower(argument)
-			if strings.HasSuffix(argLower, "notes.txt") || strings.HasSuffix(argLower, "todo.txt") {
-				_, _ = conn.Write([]byte("213 20260714091500\r\n"))
+			if file, ok := ftpLookup(argument); ok {
+				_, _ = conn.Write([]byte("213 " + file.mtime.Format("20060102150405") + "\r\n"))
 			} else {
 				_, _ = conn.Write([]byte("550 File not found.\r\n"))
 			}
@@ -268,9 +247,19 @@ func (f *FTPHoneypot) handleClient(ctx context.Context, conn net.Conn) error {
 				_, _ = conn.Write([]byte("501 Syntax error in parameters.\r\n"))
 				continue
 			}
-			ip := fmt.Sprintf("%d.%d.%d.%d", h1, h2, h3, h4)
-			port := p1*256 + p2
-			activeAddr = fmt.Sprintf("%s:%d", ip, port)
+			addr, ok := validateActiveModeTarget(srcIP, h1, h2, h3, h4, p1, p2)
+			if !ok {
+				// Prevent FTP bounce: only the client's own address and an unprivileged port are allowed.
+				f.baseService.LogEvent("ftp_bounce_attempt", map[string]interface{}{
+					"src_ip":   srcIP,
+					"src_port": srcPort,
+					"argument": argument,
+					"summary":  fmt.Sprintf("FTP PORT bounce attempt from %s to %s", srcIP, argument),
+				})
+				_, _ = conn.Write([]byte("500 Illegal PORT command.\r\n"))
+				continue
+			}
+			activeAddr = addr
 
 			if dataListener != nil {
 				dataListener.Close()
@@ -326,8 +315,7 @@ func (f *FTPHoneypot) handleClient(ctx context.Context, conn net.Conn) error {
 				continue
 			}
 
-			listContent := "-rw-r--r--   1 owner    group             120 Jul 14 09:15 notes.txt\r\n-rw-r--r--   1 owner    group             150 Jul 14 09:15 todo.txt\r\n"
-			_, _ = dataConn.Write([]byte(listContent))
+			_, _ = dataConn.Write([]byte(ftpListing()))
 			dataConn.Close()
 
 			if dataListener != nil {
@@ -350,15 +338,20 @@ func (f *FTPHoneypot) handleClient(ctx context.Context, conn net.Conn) error {
 				continue
 			}
 
-			argLower := strings.ToLower(argument)
-			var fileContent string
-			if strings.HasSuffix(argLower, "notes.txt") {
-				fileContent = "Tüm servis entegrasyonlarını tamamlayıp güvenlik duvarı kurallarını gözden geçirin.\r\n"
-			} else if strings.HasSuffix(argLower, "todo.txt") {
-				fileContent = "1. Web paneli şifrelerini değiştir\r\n2. SQL Server yedeklerini al\r\n3. Gereksiz portları kapat\r\n"
-			} else {
-				_, _ = conn.Write([]byte("550 File not found.\r\n"))
+			file, found := ftpLookup(argument)
+			if !found {
+				_, _ = conn.Write([]byte("550 Failed to open file.\r\n"))
 				continue
+			}
+			fileContent := file.content
+			if file.bait {
+				f.baseService.LogEvent("breadcrumb_read", map[string]interface{}{
+					"src_ip":   srcIP,
+					"src_port": srcPort,
+					"profile":  prof.Name,
+					"filename": file.name,
+					"summary":  fmt.Sprintf("Bait file '%s' downloaded over FTP", file.name),
+				})
 			}
 
 			_, _ = conn.Write([]byte(fmt.Sprintf("150 Opening ASCII mode data connection for %s.\r\n", argument)))
@@ -400,17 +393,14 @@ func (f *FTPHoneypot) handleClient(ctx context.Context, conn net.Conn) error {
 				continue
 			}
 
-			var fileBytes []byte
-			buf := make([]byte, 4096)
-			for {
-				dataConn.SetReadDeadline(time.Now().Add(5 * time.Second))
-				n, err := dataConn.Read(buf)
-				if n > 0 {
-					fileBytes = append(fileBytes, buf[:n]...)
-				}
-				if err != nil {
-					break
-				}
+			// One absolute transfer deadline prevents a trickle upload from
+			// extending its lifetime. Reading one sentinel byte distinguishes an
+			// exact-size payload from a truncated one without exceeding the cap.
+			dataConn.SetReadDeadline(time.Now().Add(5 * time.Second))
+			fileBytes, _ := io.ReadAll(io.LimitReader(dataConn, payloadMaxBytes+1))
+			truncated := len(fileBytes) > payloadMaxBytes
+			if truncated {
+				fileBytes = fileBytes[:payloadMaxBytes]
 			}
 			dataConn.Close()
 
@@ -422,12 +412,7 @@ func (f *FTPHoneypot) handleClient(ctx context.Context, conn net.Conn) error {
 
 			_, _ = conn.Write([]byte("226 Transfer complete.\r\n"))
 
-			captureDir := "/app/logs/captured_malware"
-			_ = os.MkdirAll(captureDir, 0755)
-			timestamp := time.Now().Format("20060102_150405")
-			safeIP := strings.ReplaceAll(srcIP, ":", "_")
-			filePath := fmt.Sprintf("%s/%s_%s_%s", captureDir, timestamp, safeIP, argument)
-			_ = os.WriteFile(filePath, fileBytes, 0644)
+			storedPath := storeCapturedPayload(srcIP, argument, fileBytes)
 
 			malwareType, scanDetails := services.AnalyzePayload(argument, fileBytes)
 
@@ -438,13 +423,15 @@ func (f *FTPHoneypot) handleClient(ctx context.Context, conn net.Conn) error {
 			f.baseService.LogEvent("captured_payload", map[string]interface{}{
 				"src_ip":       srcIP,
 				"src_port":     srcPort,
-				"profile":      f.profile.Name,
+				"profile":      prof.Name,
 				"username":     username,
 				"filename":     argument,
 				"file_size":    len(fileBytes),
 				"sha256":       sha256Sum,
 				"malware_type": malwareType,
 				"details":      scanDetails,
+				"stored_path":  storedPath,
+				"truncated":    truncated,
 				"summary":      fmt.Sprintf("Malware payload '%s' uploaded via FTP from %s. Type: %s", argument, srcIP, malwareType),
 			})
 		} else {
@@ -465,4 +452,26 @@ func init() {
 
 func (s *FTPHoneypot) PortNameHost() string {
 	return s.baseService.PortNameHost()
+}
+
+// validateActiveModeTarget checks an FTP PORT target. To prevent FTP bounce
+// attacks (scanning/connecting to third-party or internal hosts through the
+// decoy), the address must equal the control-connection client and the port
+// must be unprivileged.
+func validateActiveModeTarget(clientIP string, h1, h2, h3, h4, p1, p2 int) (string, bool) {
+	for _, v := range []int{h1, h2, h3, h4, p1, p2} {
+		if v < 0 || v > 255 {
+			return "", false
+		}
+	}
+	port := p1*256 + p2
+	if port < 1024 {
+		return "", false
+	}
+	target := netip.AddrFrom4([4]byte{byte(h1), byte(h2), byte(h3), byte(h4)})
+	client, err := netip.ParseAddr(clientIP)
+	if err != nil || client.Unmap() != target {
+		return "", false
+	}
+	return netip.AddrPortFrom(target, uint16(port)).String(), true
 }

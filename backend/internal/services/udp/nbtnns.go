@@ -1,20 +1,22 @@
 package udp
 
 import (
-	"honeypot-orchestrator/backend/internal/profiles"
 	"context"
+	"encoding/binary"
 	"fmt"
 	"net"
 	"strings"
 
 	"honeypot-orchestrator/backend/internal/defense"
-	"honeypot-orchestrator/backend/internal/services"
 	"honeypot-orchestrator/backend/internal/logger"
+	"honeypot-orchestrator/backend/internal/profiles"
+	"honeypot-orchestrator/backend/internal/services"
 )
 
 type NBTNSSHoneypot struct {
 	baseService *services.BaseUDPService
 	host        string
+	profile     services.ProfileHolder
 }
 
 func NewNBTNSSHoneypot(
@@ -23,8 +25,10 @@ func NewNBTNSSHoneypot(
 	port int,
 	el *logger.EventLogger,
 	ds *defense.DefenseSystem,
+	initialProfile *profiles.HoneypotProfile,
 ) *NBTNSSHoneypot {
 	n := &NBTNSSHoneypot{host: host}
+	n.profile.Store(initialProfile)
 	n.baseService = services.NewBaseUDPService(name, host, port, el, ds, n.handleDatagram)
 	return n
 }
@@ -53,90 +57,131 @@ func (n *NBTNSSHoneypot) Proto() string {
 	return n.baseService.Proto()
 }
 
+func (n *NBTNSSHoneypot) SetProfile(prof *profiles.HoneypotProfile) {
+	n.profile.Store(prof)
+}
+
+const (
+	nbnsTypeNB     = 0x0020
+	nbnsTypeNBSTAT = 0x0021
+	// nbnsQueryLen is header(12) + length byte(1) + encoded name(32) +
+	// root label(1) + QTYPE(2) + QCLASS(2).
+	nbnsQueryLen = 50
+)
+
+type nbnsQuery struct {
+	name   string // without padding
+	suffix byte   // 16th byte (service type: 0x00 workstation, 0x20 server ...)
+	qtype  uint16
+}
+
+// parseNbnsQuery validates an NBT-NS name query. Responses (R=1), non-query
+// opcodes (registration, release, refresh, WACK), QDCOUNT != 1, scoped and
+// malformed names are rejected and never answered (D-55).
+func parseNbnsQuery(data []byte) (nbnsQuery, bool) {
+	if len(data) < nbnsQueryLen {
+		return nbnsQuery{}, false
+	}
+	if data[2]&0x80 != 0 || (data[2]>>3)&0x0F != 0 {
+		return nbnsQuery{}, false
+	}
+	if binary.BigEndian.Uint16(data[4:6]) != 1 {
+		return nbnsQuery{}, false
+	}
+	if data[12] != 32 || data[45] != 0 {
+		return nbnsQuery{}, false
+	}
+	raw, ok := decodeNetbiosName(data[13:45])
+	if !ok {
+		return nbnsQuery{}, false
+	}
+	return nbnsQuery{
+		name:   strings.TrimRight(string(raw[:15]), " \x00"),
+		suffix: raw[15],
+		qtype:  binary.BigEndian.Uint16(data[46:48]),
+	}, true
+}
+
 func (n *NBTNSSHoneypot) handleDatagram(ctx context.Context, data []byte, srcAddr *net.UDPAddr) ([]byte, error) {
 	srcIP := srcAddr.IP.String()
 	srcPort := srcAddr.Port
 
-	if len(data) < 48 {
+	q, ok := parseNbnsQuery(data)
+	if !ok || q.name == "" {
 		return nil, nil
 	}
+	prof := n.profile.Load()
+	decoy := isDecoyName(prof, q.name)
+	suffix := fmt.Sprintf("<%02X>", q.suffix)
 
-	queryType := data[46:48]
-	queryName := parseNetbiosNsName(data)
-	if queryName == "" {
-		return nil, nil
-	}
-
-	if queryType[0] == 0x00 && queryType[1] == 0x21 {
+	if q.qtype == nbnsTypeNBSTAT {
+		// Node status reveals the persona's names but redirects nothing,
+		// so it is answered for the wildcard and for decoy names only.
+		answered := q.name == "*" || decoy
 		n.baseService.LogEvent("netbios_ns_node_status_query", map[string]interface{}{
 			"src_ip":     srcIP,
 			"src_port":   srcPort,
-			"query_name": queryName,
+			"query_name": q.name,
+			"suffix":     suffix,
+			"answered":   answered,
 			"summary":    fmt.Sprintf("NetBIOS NS Node Status query (NBSTAT) from %s", srcIP),
 		})
-	} else {
-		n.baseService.LogEvent("netbios_ns_query", map[string]interface{}{
-			"src_ip":     srcIP,
-			"src_port":   srcPort,
-			"query_name": queryName,
-			"summary":    fmt.Sprintf("NetBIOS NS query for %s", queryName),
-		})
-	}
-
-	respIP := "127.0.0.1"
-	if n.host != "0.0.0.0" && n.host != "::" && n.host != "" {
-		respIP = n.host
-	}
-
-	var response []byte
-	if queryType[0] == 0x00 && queryType[1] == 0x21 {
-		response = buildNetbiosNsNodeStatusResponse(data)
-	} else {
-		response = buildNetbiosNsResponse(data, respIP)
-	}
-
-	return response, nil
-}
-
-func decodeNetbiosNsName(encoded []byte) string {
-	if len(encoded) < 32 {
-		return ""
-	}
-	var decoded []byte
-	for i := 0; i < 32; i += 2 {
-		high := int(encoded[i]) - 0x41
-		low := int(encoded[i+1]) - 0x41
-		if high < 0 || low < 0 {
-			return "<unknown>"
+		if !answered {
+			return nil, nil
 		}
-		decoded = append(decoded, byte((high<<4)|low))
+		return buildNetbiosNsNodeStatusResponseFor(data, prof.SMB.Hostname, prof.SMB.Domain), nil
 	}
-	s := string(decoded)
-	return strings.TrimRight(s, " ")
+
+	var respIP net.IP
+	answerable := decoy && q.qtype == nbnsTypeNB && (q.suffix == 0x00 || q.suffix == 0x20)
+	if answerable {
+		respIP = answerIPv4(n.host, srcAddr)
+	}
+	answered := answerable && respIP != nil
+
+	n.baseService.LogEvent("netbios_ns_query", map[string]interface{}{
+		"src_ip":     srcIP,
+		"src_port":   srcPort,
+		"query_name": q.name,
+		"suffix":     suffix,
+		"decoy_name": decoy,
+		"answered":   answered,
+		"summary":    fmt.Sprintf("NetBIOS NS query for %s%s", q.name, suffix),
+	})
+
+	if !answered {
+		return nil, nil
+	}
+	return buildNetbiosNsResponse(data, respIP.String()), nil
 }
 
-func parseNetbiosNsName(data []byte) string {
-	if len(data) < 12+33 {
-		return ""
+// decodeNetbiosName reverses first-level encoding (RFC 1001 14.1): each
+// byte is two characters in 'A'..'P'.
+func decodeNetbiosName(encoded []byte) ([]byte, bool) {
+	if len(encoded) != 32 {
+		return nil, false
 	}
-	nameLen := data[12]
-	if nameLen != 32 {
-		return ""
+	out := make([]byte, 16)
+	for i := 0; i < 16; i++ {
+		hi, lo := encoded[2*i], encoded[2*i+1]
+		if hi < 'A' || hi > 'P' || lo < 'A' || lo > 'P' {
+			return nil, false
+		}
+		out[i] = (hi-'A')<<4 | (lo - 'A')
 	}
-	return decodeNetbiosNsName(data[13 : 13+32])
+	return out, true
 }
 
 func buildNetbiosNsResponse(queryData []byte, ipAddressStr string) []byte {
-	if len(queryData) < 12 {
+	if len(queryData) < 12+34 {
 		return nil
 	}
 	txID := queryData[0:2]
 	nameSec := queryData[12 : 12+34]
 
-	ip := net.ParseIP(ipAddressStr)
-	ipBytes := ip.To4()
+	ipBytes := net.ParseIP(ipAddressStr).To4()
 	if ipBytes == nil {
-		ipBytes = []byte{127, 0, 0, 1}
+		return nil
 	}
 
 	header := []byte{
@@ -168,9 +213,15 @@ func buildNetbiosNsResponse(queryData []byte, ipAddressStr string) []byte {
 	return append(header, answer...)
 }
 
-func buildNetbiosNsNodeStatusResponse(queryData []byte) []byte {
-	if len(queryData) < 12 {
+func buildNetbiosNsNodeStatusResponseFor(queryData []byte, hostname, domain string) []byte {
+	if len(queryData) < 12+34 {
 		return nil
+	}
+	if hostname == "" {
+		hostname = "WIN-SRV2019"
+	}
+	if domain == "" {
+		domain = "WORKGROUP"
 	}
 	txID := queryData[0:2]
 	nameSec := queryData[12 : 12+34]
@@ -184,9 +235,9 @@ func buildNetbiosNsNodeStatusResponse(queryData []byte) []byte {
 		0x00, 0x00,
 	}
 
-	n1 := padNetbiosName("WIN-SRV2019", 0x00, 0x04, 0x00)
-	n2 := padNetbiosName("CORP", 0x00, 0x84, 0x00)
-	n3 := padNetbiosName("WIN-SRV2019", 0x20, 0x04, 0x00)
+	n1 := padNetbiosName(hostname, 0x00, 0x04, 0x00)
+	n2 := padNetbiosName(domain, 0x00, 0x84, 0x00)
+	n3 := padNetbiosName(hostname, 0x20, 0x04, 0x00)
 	namesPayload := append(n1, n2...)
 	namesPayload = append(namesPayload, n3...)
 
@@ -217,6 +268,9 @@ func buildNetbiosNsNodeStatusResponse(queryData []byte) []byte {
 
 func padNetbiosName(name string, suffix byte, flagsHigh, flagsLow byte) []byte {
 	buf := make([]byte, 18)
+	if len(name) > 15 {
+		name = name[:15]
+	}
 	copy(buf, []byte(strings.ToUpper(name)))
 	for i := len(name); i < 15; i++ {
 		buf[i] = 0x20
@@ -229,7 +283,7 @@ func padNetbiosName(name string, suffix byte, flagsHigh, flagsLow byte) []byte {
 
 func init() {
 	services.Registry["nbtnns"] = func(name, host string, port int, el *logger.EventLogger, ds *defense.DefenseSystem, prof *profiles.HoneypotProfile) services.HoneypotService {
-		return NewNBTNSSHoneypot(name, host, port, el, ds)
+		return NewNBTNSSHoneypot(name, host, port, el, ds, prof)
 	}
 }
 

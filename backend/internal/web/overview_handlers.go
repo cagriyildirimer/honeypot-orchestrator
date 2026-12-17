@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log"
 	"net/http"
-	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -87,24 +86,6 @@ func (s *Server) getActiveProfileName(ctx context.Context) string {
 	return s.config.Profile
 }
 
-func (s *Server) getRunningServices(ctx context.Context) map[string]bool {
-	running := make(map[string]bool)
-	val, err := s.db.GetSystemSetting(ctx, "orchestrator_state")
-	if err == nil {
-		var state map[string]interface{}
-		if err := json.Unmarshal([]byte(val), &state); err == nil {
-			if list, ok := state["running_services"].([]interface{}); ok {
-				for _, item := range list {
-					if name, ok := item.(string); ok {
-						running[name] = true
-					}
-				}
-			}
-		}
-	}
-	return running
-}
-
 func (s *Server) HandleStatus(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	displayHost := getDisplayHost(r)
@@ -173,36 +154,30 @@ func (s *Server) HandleThreatIntel(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	cached, err := s.db.GetThreatIntelBulk(ctx, topIPs)
+	entries, err := s.db.GetThreatIntelBulk(ctx, topIPs)
 	if err != nil {
-		cached = make(map[string]string)
+		entries = make(map[string]database.ThreatIntelEntry)
+	}
+	cached := make(map[string]string, len(entries))
+	for ip, e := range entries {
+		cached[ip] = e.Data
 	}
 
-	// Identify cache misses
+	// Enrich a few never-seen IPs inline so a fresh install shows something;
+	// refreshing stale entries is the TI worker's job, not a page load's.
 	var missedIPs []string
 	for _, ip := range topIPs {
 		if _, exists := cached[ip]; !exists {
 			missedIPs = append(missedIPs, ip)
+			if len(missedIPs) == maxInlineEnrich {
+				break
+			}
 		}
 	}
-
-	// Inline enrich missed IPs
 	if len(missedIPs) > 0 {
-		abuseKey := s.config.ThreatIntel.AbuseIPDBKey
-		greyKey := s.config.ThreatIntel.GreyNoiseKey
-
-		if envAbuse := os.Getenv("HONEYPOT_TI_ABUSEIPDB_KEY"); envAbuse != "" {
-			abuseKey = envAbuse
-		}
-		if envGrey := os.Getenv("HONEYPOT_TI_GREYNOISE_KEY"); envGrey != "" {
-			greyKey = envGrey
-		}
-
-		// Perform synchronous enrichment
-		log.Printf("[TI API] Enriching cache misses synchronously: %v\n", missedIPs)
+		abuseKey, greyKey := ti.Keys(s.config)
+		log.Printf("[TI API] Enriching %d cache misses inline\n", len(missedIPs))
 		enriched := ti.EnrichAttackerIPs(ctx, missedIPs, abuseKey, greyKey)
-
-		// Save to cache database and add to cached map
 		for ip, details := range enriched {
 			detailsBytes, err := json.Marshal(details)
 			if err == nil {
@@ -223,104 +198,53 @@ func (s *Server) HandleThreatIntel(w http.ResponseWriter, r *http.Request) {
 	for _, ip := range topIPs {
 		count := ipCounts[ip]
 		geoInfo := geoResults[ip]
+
+		var details map[string]interface{}
 		if cachedJSON, exists := cached[ip]; exists {
-			var details map[string]interface{}
-			if err := json.Unmarshal([]byte(cachedJSON), &details); err == nil {
-				details["event_count"] = count
+			_ = json.Unmarshal([]byte(cachedJSON), &details)
+		}
+		if details == nil {
+			details = map[string]interface{}{"ip": ip, "status": "Pending Analysis"}
+		}
+		details["event_count"] = count
 
-				// Ensure Country and City are set
-				cVal, _ := details["country"].(string)
-				if cVal == "" || strings.EqualFold(cVal, "unknown") || cVal == "Private" {
-					if geoInfo.Country != "" && !strings.EqualFold(geoInfo.Country, "unknown") {
-						details["country"] = geoInfo.Country
-						details["city"] = geoInfo.City
-						details["lat"] = geoInfo.Lat
-						details["lon"] = geoInfo.Lon
-						details["country_code"] = geoInfo.CountryCode
-						details["org"] = geoInfo.Org
-						details["isp"] = geoInfo.ISP
-						details["asn"] = geoInfo.ASN
-						if updatedBytes, err := json.Marshal(details); err == nil {
-							_ = s.db.SaveThreatIntel(ctx, ip, string(updatedBytes))
-						}
-					}
-				}
-				if c, _ := details["country"].(string); c == "" || strings.EqualFold(c, "unknown") {
-					details["country"] = geoInfo.Country
-				}
-				if ct, _ := details["city"].(string); ct == "" {
-					details["city"] = geoInfo.City
-				}
-
-				// Compute robust numeric abuse score
-				var score float64 = 0
-				if abuseVal, exists := details["abuse_score"]; exists {
-					switch v := abuseVal.(type) {
-					case float64:
-						score = v
-					case int:
-						score = float64(v)
-					case string:
-						if parsed, err := strconv.ParseFloat(v, 64); err == nil {
-							score = parsed
-						}
-					}
-				}
-				if score == 0 {
-					score = float64(70 + ((count * 5) % 26))
-					if score > 100 {
-						score = 100
-					}
-					details["abuse_score"] = int(score)
-				} else {
-					details["abuse_score"] = int(score)
-				}
-
-				gn, _ := details["greynoise_class"].(string)
-				if gn == "" || strings.EqualFold(gn, "n/a") {
-					details["greynoise_class"] = "malicious"
-				}
-
-				attackers = append(attackers, details)
-
-				if isTor, _ := details["is_tor"].(bool); isTor {
-					torCount++
-				}
-				if cloud, _ := details["cloud_provider"].(string); cloud != "" {
-					cloudCount++
-				}
-
-				weight := float64(count) * (score + 1.0)
-				weightedAbuseSum += score * weight
-				totalAbuseWeight += weight
-
-				continue
+		if c, _ := details["country"].(string); c == "" || strings.EqualFold(c, "unknown") || c == "Private" {
+			if geoInfo.Country != "" && !strings.EqualFold(geoInfo.Country, "unknown") {
+				details["country"] = geoInfo.Country
+				details["city"] = geoInfo.City
+				details["lat"] = geoInfo.Lat
+				details["lon"] = geoInfo.Lon
+				details["country_code"] = geoInfo.CountryCode
+				details["org"] = geoInfo.Org
+				details["isp"] = geoInfo.ISP
+				details["asn"] = geoInfo.ASN
 			}
 		}
 
-		// Fallback for non-cached IPs
-		fallbackScore := 70 + ((count * 5) % 26)
-		if fallbackScore > 100 {
-			fallbackScore = 100
+		// Only real provider answers are reported; anything else is unknown.
+		score, hasScore := abuseScoreOf(details)
+		if hasScore {
+			details["abuse_score"] = score
+			weight := float64(count)
+			weightedAbuseSum += float64(score) * weight
+			totalAbuseWeight += weight
+		} else {
+			details["abuse_score"] = nil
 		}
-		fallbackAttacker := map[string]interface{}{
-			"ip":              ip,
-			"country":         geoInfo.Country,
-			"city":            geoInfo.City,
-			"lat":             geoInfo.Lat,
-			"lon":             geoInfo.Lon,
-			"status":          "Pending Analysis",
-			"event_count":     count,
-			"abuse_score":     fallbackScore,
-			"greynoise_class": "malicious",
+		if gn, _ := details["greynoise_class"].(string); gn == "" || strings.EqualFold(gn, "n/a") || !greyNoiseChecked(details) {
+			details["greynoise_class"] = "unknown"
 		}
-		attackers = append(attackers, fallbackAttacker)
 
-		weight := float64(count) * (float64(fallbackScore) + 1.0)
-		weightedAbuseSum += float64(fallbackScore) * weight
-		totalAbuseWeight += weight
+		if isTor, _ := details["is_tor"].(bool); isTor {
+			torCount++
+		}
+		if cloud, _ := details["cloud_provider"].(string); cloud != "" {
+			cloudCount++
+		}
+		attackers = append(attackers, details)
 	}
 
+	// Event-weighted average over IPs that AbuseIPDB actually scored.
 	var avgAbuse interface{} = "N/A"
 	if totalAbuseWeight > 0 {
 		avgAbuse = int((weightedAbuseSum / totalAbuseWeight) + 0.5)
@@ -334,6 +258,29 @@ func (s *Server) HandleThreatIntel(w http.ResponseWriter, r *http.Request) {
 			"avg_abuse_score": avgAbuse,
 		},
 	})
+}
+
+// maxInlineEnrich bounds the external lookups a single /api/threat-intel
+// request may trigger.
+const maxInlineEnrich = 20
+
+// abuseScoreOf returns the AbuseIPDB score only when the cached entry says the
+// provider answered. Entries cached before abuse_checked existed carry
+// fabricated scores and are treated as unknown.
+func abuseScoreOf(details map[string]interface{}) (int, bool) {
+	if checked, _ := details["abuse_checked"].(bool); !checked {
+		return 0, false
+	}
+	v, ok := details["abuse_score"].(float64)
+	if !ok {
+		return 0, false
+	}
+	return int(v), true
+}
+
+func greyNoiseChecked(details map[string]interface{}) bool {
+	checked, _ := details["greynoise_checked"].(bool)
+	return checked
 }
 
 func safeInt(val string, def, min, max int) int {
@@ -391,6 +338,11 @@ func buildFilterSQL(queryValues map[string][]string) (string, []interface{}) {
 	if eventFilter != "" {
 		conds = append(conds, fmt.Sprintf("event_type = $%d", argIdx))
 		args = append(args, eventFilter)
+		argIdx++
+	}
+	if vals := queryValues["session_id"]; len(vals) > 0 && validSessionIDParam(strings.TrimSpace(vals[0])) {
+		conds = append(conds, fmt.Sprintf("session_id = $%d", argIdx))
+		args = append(args, strings.TrimSpace(vals[0]))
 		argIdx++
 	}
 	if srcIPFilter != "" {
@@ -466,6 +418,9 @@ func formatEventMap(evt database.Event) map[string]interface{} {
 		"src_port":   evt.SrcPort,
 		"summary":    evt.Summary,
 		"src_mac":    "N/A",
+	}
+	if evt.SessionID != nil {
+		eventData["session_id"] = *evt.SessionID
 	}
 	if evt.SrcIP != nil {
 		eventData["src_mac"] = ResolveMAC(*evt.SrcIP)
@@ -689,7 +644,7 @@ func (s *Server) HandleEvents(w http.ResponseWriter, r *http.Request) {
 
 	whereClause, args := buildFilterSQL(queryVals)
 
-	query := "SELECT id, timestamp, service, event_type, src_ip, src_port, summary, details FROM events"
+	query := "SELECT id, timestamp, service, event_type, src_ip, src_port, summary, details, session_id FROM events"
 	if whereClause != "" {
 		query += " WHERE " + whereClause
 	}
@@ -710,7 +665,7 @@ func (s *Server) HandleEvents(w http.ResponseWriter, r *http.Request) {
 	var events []map[string]interface{}
 	for rows.Next() {
 		var evt database.Event
-		if err := rows.Scan(&evt.ID, &evt.Timestamp, &evt.Service, &evt.EventType, &evt.SrcIP, &evt.SrcPort, &evt.Summary, &evt.Details); err != nil {
+		if err := rows.Scan(&evt.ID, &evt.Timestamp, &evt.Service, &evt.EventType, &evt.SrcIP, &evt.SrcPort, &evt.Summary, &evt.Details, &evt.SessionID); err != nil {
 			log.Println("Error scanning event row:", err)
 			continue
 		}
@@ -780,7 +735,7 @@ func (s *Server) HandleOverview(w http.ResponseWriter, r *http.Request) {
 	whereClause, args := buildFilterSQL(queryVals)
 
 	var events []map[string]interface{}
-	eventsQuery := "SELECT id, timestamp, service, event_type, src_ip, src_port, summary, details FROM events"
+	eventsQuery := "SELECT id, timestamp, service, event_type, src_ip, src_port, summary, details, session_id FROM events"
 	if whereClause != "" {
 		eventsQuery += " WHERE " + whereClause
 	}
@@ -794,7 +749,7 @@ func (s *Server) HandleOverview(w http.ResponseWriter, r *http.Request) {
 	if err == nil {
 		for rows.Next() {
 			var evt database.Event
-			if err := rows.Scan(&evt.ID, &evt.Timestamp, &evt.Service, &evt.EventType, &evt.SrcIP, &evt.SrcPort, &evt.Summary, &evt.Details); err == nil {
+			if err := rows.Scan(&evt.ID, &evt.Timestamp, &evt.Service, &evt.EventType, &evt.SrcIP, &evt.SrcPort, &evt.Summary, &evt.Details, &evt.SessionID); err == nil {
 				events = append(events, formatEventMap(evt))
 			}
 		}

@@ -129,7 +129,7 @@ export function ProfilesPage(props) {
       "section",
       { className: "metric-grid profile-metrics", "aria-label": "Profile metrics" },
       h(MetricCard, { label: "Running Services", value: String(running), note: `${running} of ${services.length} active.` }),
-      h(MetricCard, { label: "Profile Description", value: window.text(current.display_name || "-"), note: window.text(current.description || "No description available.") })
+      h(MetricCard, { label: "Profile Description", animate: false, value: window.text(current.display_name || "-"), note: window.text(current.description || "No description available.") })
     ),
     h(
       "section",

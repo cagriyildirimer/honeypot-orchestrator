@@ -2,6 +2,33 @@ const h = React.createElement;
 const { useState, useEffect, useMemo } = React;
 import { usePolling } from '../utils.js';
 import { PageSkeleton, ThreatIntelPanel } from './Core.js';
+import { ErrorBoundary } from './ErrorBoundary.js';
+import { toCsv, safeExternalUrl, displayText } from '../lib/sanitize.js';
+
+// Backend formatEventMap copies details keys to the top level, but a nested
+// "details" key (e.g. FTP scanDetails string) can overwrite the details object.
+// Always return a plain object so field lookups never throw.
+function eventDetails(evt) {
+  const d = evt && evt.details;
+  return d && typeof d === "object" && !Array.isArray(d) ? d : {};
+}
+
+function firstPresent(...values) {
+  for (const v of values) {
+    if (v !== undefined && v !== null && v !== "") return v;
+  }
+  return undefined;
+}
+
+function downloadTextFile(content, filename, mimeType) {
+  const blob = new Blob([content], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  link.click();
+  URL.revokeObjectURL(url);
+}
 
 function getFlagEmoji(countryCode) {
   const code = String(countryCode || "").toUpperCase();
@@ -308,21 +335,12 @@ export function AnalyzePage(props) {
         e.password || "",
         e.summary || ""
       ]);
-      content = [
-        headers.join(","),
-        ...rows.map(r => r.map(val => `"${String(val).replace(/"/g, '""')}"`).join(","))
-      ].join("\n");
+      content = toCsv(headers, rows);
       filename += ".csv";
-      mimeType = "text/csv";
+      mimeType = "text/csv;charset=utf-8";
     }
 
-    const blob = new Blob([content], { type: mimeType });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = filename;
-    link.click();
-    URL.revokeObjectURL(url);
+    downloadTextFile(content, filename, mimeType);
     window.showToast(`Exported ${harvestEvents.length} records successfully.`, "success");
   }
 
@@ -352,21 +370,12 @@ export function AnalyzePage(props) {
         e.password || "",
         e.command || ""
       ]);
-      content = [
-        headers.join(","),
-        ...rows.map(r => r.map(val => `"${String(val).replace(/"/g, '""')}"`).join(","))
-      ].join("\n");
+      content = toCsv(headers, rows);
       filename += ".csv";
-      mimeType = "text/csv";
+      mimeType = "text/csv;charset=utf-8";
     }
 
-    const blob = new Blob([content], { type: mimeType });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = filename;
-    link.click();
-    URL.revokeObjectURL(url);
+    downloadTextFile(content, filename, mimeType);
     window.showToast(`Exported ${timelineEvents.length} timeline events successfully.`, "success");
   }
 
@@ -652,7 +661,7 @@ export function AnalyzePage(props) {
                   h(
                     "div",
                     { className: "attacker-lifecycle-stats" },
-                    h("span", { className: "attacker-lifecycle-badge badge-abuse" }, `Abuse: ${attacker.abuse_score || 0}%`),
+                    h("span", { className: "attacker-lifecycle-badge badge-abuse" }, typeof attacker.abuse_score === "number" ? `Abuse: ${attacker.abuse_score}%` : "Abuse: N/A"),
                     h("span", { className: "attacker-lifecycle-badge badge-events" }, `${attacker.event_count || 0} hits`)
                   )
                 );
@@ -661,7 +670,7 @@ export function AnalyzePage(props) {
       )
     ),
 
-    h(ThreatIntelPanel, { data: tiData }),
+    h(ErrorBoundary, { scope: "panel", title: "Threat intelligence could not be displayed" }, h(ThreatIntelPanel, { data: tiData })),
 
     // Attack Timeline Panel
     h(
@@ -908,9 +917,13 @@ export function AnalyzePage(props) {
             : payloadEvents.length === 0
               ? h("tr", null, h("td", { colSpan: 7, className: "empty-row" }, "No malware payloads captured yet."))
               : payloadEvents.map((evt, idx) => {
-                  let rawName = evt.filename || details.filename;
+                  const details = eventDetails(evt);
+                  // FTP payloads carry the scan description as a string in evt.details
+                  const scanNote = typeof evt.details === "string" ? evt.details : undefined;
+                  let rawName = firstPresent(evt.filename, details.filename);
+                  rawName = rawName === undefined ? "" : displayText(rawName);
                   if (!rawName || rawName === "http exploit" || rawName === "http_exploit") {
-                    if (evt.summary && evt.summary.includes("'")) {
+                    if (typeof evt.summary === "string" && evt.summary.includes("'")) {
                       const parts = evt.summary.split("'");
                       if (parts.length >= 3 && parts[1]) {
                         rawName = parts[1];
@@ -918,21 +931,34 @@ export function AnalyzePage(props) {
                     }
                   }
                   const filename = rawName || "http_payload.txt";
-                  const fileSize = evt.file_size || details.file_size;
-                  const malwareType = evt.malware_type || details.malware_type || "Generic Payload";
-                  const sha256 = evt.sha256 || details.sha256 || "N/A";
-                  const downloadUrl = evt.download_url || details.download_url;
+                  const fileSizeNum = Number(firstPresent(evt.file_size, details.file_size));
+                  const hasFileSize = Number.isFinite(fileSizeNum) && fileSizeNum >= 0;
+                  const malwareType = displayText(firstPresent(evt.malware_type, details.malware_type), "Generic Payload");
+                  const sha256 = displayText(firstPresent(evt.sha256, details.sha256), "N/A");
+                  const rawDownloadUrl = firstPresent(evt.download_url, details.download_url);
+                  const downloadUrl = rawDownloadUrl === undefined ? "" : displayText(rawDownloadUrl);
+                  const safeUrl = safeExternalUrl(downloadUrl);
+
+                  let sourceCell;
+                  if (safeUrl) {
+                    sourceCell = h("a", { href: safeUrl, target: "_blank", rel: "noopener noreferrer", style: { color: "var(--neon-blue)" } }, safeUrl);
+                  } else if (downloadUrl) {
+                    // Non-http(s)/ftp scheme: show as plain text, never as a link
+                    sourceCell = h("code", null, downloadUrl);
+                  } else {
+                    sourceCell = evt.service === "ftp" ? "Direct Upload (FTP)" : "unknown";
+                  }
 
                   return h(
                     "tr",
                     { key: evt.id || idx },
-                    h("td", null, evt.timestamp),
-                    h("td", null, h("span", { className: "table-strong" }, evt.src_ip)),
+                    h("td", null, displayText(evt.timestamp, "-")),
+                    h("td", null, h("span", { className: "table-strong" }, displayText(evt.src_ip, "-"))),
                     h("td", null, filename),
-                    h("td", null, fileSize ? `${(fileSize / 1024).toFixed(2)} KB` : "unknown"),
-                    h("td", null, h("span", { className: "status-badge badge-threat" }, malwareType)),
+                    h("td", null, hasFileSize ? `${(fileSizeNum / 1024).toFixed(2)} KB` : "unknown"),
+                    h("td", null, h("span", { className: "status-badge badge-threat", title: scanNote }, malwareType)),
                     h("td", null, h("code", { style: { fontSize: "0.85em" } }, sha256)),
-                    h("td", null, downloadUrl ? h("a", { href: downloadUrl, target: "_blank", style: { color: "var(--neon-blue)" } }, downloadUrl) : "Direct Upload (FTP)")
+                    h("td", null, sourceCell)
                   );
                 })
         )

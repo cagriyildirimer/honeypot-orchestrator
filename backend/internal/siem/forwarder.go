@@ -143,18 +143,8 @@ func (f *Forwarder) Forward(evt *database.Event) {
 			continue
 		}
 
-		if c.Scope == "alerts" {
-			critical := false
-			criticalTypes := []string{"login_attempt", "login_success", "credential_attempt", "ssh_command", "sql_query", "exploit_attempt", "command_execution"}
-			for _, ct := range criticalTypes {
-				if evt.EventType == ct {
-					critical = true
-					break
-				}
-			}
-			if !critical {
-				continue
-			}
+		if c.Scope == "alerts" && !IsAlert(evt.EventType) {
+			continue
 		}
 
 		go func(target SiemTarget) {
@@ -217,7 +207,7 @@ func (f *Forwarder) ForwardTo(target SiemTarget, evt *database.Event) error {
 				f.mu.Lock()
 				if existing := f.tcpConns[key]; existing != nil {
 					newConn.Close() // Close duplicate connection
-					conn = existing  // Reuse existing connection
+					conn = existing // Reuse existing connection
 				} else {
 					f.tcpConns[key] = newConn
 					conn = newConn
@@ -289,3 +279,29 @@ func (f *Forwarder) startSyncLoop() {
 		f.Sync(context.Background())
 	}
 }
+
+// alertTypes are the events a SIEM in "alerts" scope receives: logins,
+// what attackers type, what they drop, and every sign of a real intruder
+// (breadcrumbs, the sandbox, a decoy reaching out). Connection noise,
+// protocol handshakes and lifecycle events stay out.
+var alertTypes = map[string]bool{
+	// Authentication
+	"login_attempt": true, "login_success": true, "credential_attempt": true,
+	"mssql_login_direct": true,
+	// Commands and queries, per protocol
+	"ssh_command": true, "telnet_command": true, "ftp_command": true,
+	"sql_query": true, "winrm_request": true, "command_execution": true,
+	// Exploitation and abuse
+	"exploit_attempt": true, "ftp_bounce_attempt": true,
+	// Payloads (emulated shell downloads and sandbox drops)
+	"captured_payload": true,
+	// Real-attacker signals
+	"breadcrumb_read": true, "breadcrumb_used": true,
+	"sandbox_started": true, "sandbox_ended": true, "sandbox_fs_changes": true,
+	"sandbox_unavailable": true,
+	// A decoy trying to reach the LAN or the internet: likely compromised
+	"egress_blocked": true,
+}
+
+// IsAlert reports whether an event type belongs to the "alerts" scope.
+func IsAlert(eventType string) bool { return alertTypes[eventType] }

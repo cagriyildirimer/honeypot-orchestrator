@@ -2,6 +2,7 @@ package web
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -107,6 +108,10 @@ func (s *Server) HandleAddWhitelist(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := s.defense.AddToWhitelist(r.Context(), req.IP, req.Description); err != nil {
+		if errors.Is(err, defense.ErrInvalidTarget) {
+			JSONResponse(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
 		JSONResponse(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
@@ -164,6 +169,10 @@ func (s *Server) HandleAddBlacklist(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := s.defense.AddToBlacklist(r.Context(), req.IP, req.Description); err != nil {
+		if errors.Is(err, defense.ErrInvalidTarget) {
+			JSONResponse(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
 		JSONResponse(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
@@ -703,22 +712,6 @@ func mathRound(val float64, precision int) float64 {
 	resStr := fmt.Sprintf(format, val)
 	res, _ := strconv.ParseFloat(resStr, 64)
 	return res
-}
-
-func (s *Server) HandleInjectEvent(w http.ResponseWriter, r *http.Request) {
-	var evt map[string]interface{}
-	if err := DecodeJSON(r, &evt); err != nil {
-		JSONResponse(w, http.StatusBadRequest, map[string]string{"error": "Invalid request payload"})
-		return
-	}
-
-	// Direct injection through the EventLogger so it pops up in the SSE live alerts stream
-	s.logger.Log(evt)
-
-	JSONResponse(w, http.StatusOK, map[string]string{
-		"status":  "event_injected",
-		"message": "Event successfully logged, saved to DB, and broadcasted to Web UI",
-	})
 }
 
 func (s *Server) HandleGetAuditLogs(w http.ResponseWriter, r *http.Request) {

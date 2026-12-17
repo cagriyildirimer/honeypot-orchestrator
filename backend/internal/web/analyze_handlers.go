@@ -74,7 +74,7 @@ func (s *Server) HandleAnalyze(w http.ResponseWriter, r *http.Request) {
 
 	// Query last 5000 events from the database
 	query := `
-		SELECT id, timestamp, service, event_type, src_ip, src_port, summary, details 
+		SELECT id, timestamp, service, event_type, src_ip, src_port, summary, details, session_id
 		FROM events 
 		ORDER BY timestamp DESC 
 		LIMIT 5000
@@ -89,7 +89,7 @@ func (s *Server) HandleAnalyze(w http.ResponseWriter, r *http.Request) {
 	var events []database.Event
 	for rows.Next() {
 		var evt database.Event
-		if err := rows.Scan(&evt.ID, &evt.Timestamp, &evt.Service, &evt.EventType, &evt.SrcIP, &evt.SrcPort, &evt.Summary, &evt.Details); err == nil {
+		if err := rows.Scan(&evt.ID, &evt.Timestamp, &evt.Service, &evt.EventType, &evt.SrcIP, &evt.SrcPort, &evt.Summary, &evt.Details, &evt.SessionID); err == nil {
 			events = append(events, evt)
 		}
 	}
@@ -382,7 +382,7 @@ func (s *Server) HandleExportIocSTIX(w http.ResponseWriter, r *http.Request) {
 	}
 
 	nowStr := time.Now().UTC().Format(time.RFC3339)
-	bundleID := fmt.Sprintf("bundle--%s", generateStixID("bundle-"+nowStr)[11:])
+	bundleID := fmt.Sprintf("bundle--%s", generateStixID("bundle-" + nowStr)[11:])
 
 	var objects []stixIndicator
 	for _, row := range iocs {

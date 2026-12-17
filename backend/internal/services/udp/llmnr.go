@@ -1,20 +1,22 @@
 package udp
 
 import (
-	"honeypot-orchestrator/backend/internal/profiles"
 	"context"
+	"encoding/binary"
 	"fmt"
 	"net"
 	"strings"
 
 	"honeypot-orchestrator/backend/internal/defense"
-	"honeypot-orchestrator/backend/internal/services"
 	"honeypot-orchestrator/backend/internal/logger"
+	"honeypot-orchestrator/backend/internal/profiles"
+	"honeypot-orchestrator/backend/internal/services"
 )
 
 type LLMNRHoneypot struct {
 	baseService *services.BaseUDPService
 	host        string
+	profile     services.ProfileHolder
 }
 
 func NewLLMNRHoneypot(
@@ -23,8 +25,10 @@ func NewLLMNRHoneypot(
 	port int,
 	el *logger.EventLogger,
 	ds *defense.DefenseSystem,
+	initialProfile *profiles.HoneypotProfile,
 ) *LLMNRHoneypot {
 	l := &LLMNRHoneypot{host: host}
+	l.profile.Store(initialProfile)
 	l.baseService = services.NewBaseUDPService(name, host, port, el, ds, l.handleDatagram)
 	return l
 }
@@ -53,29 +57,75 @@ func (l *LLMNRHoneypot) Stop() error {
 	return l.baseService.Stop()
 }
 
+func (l *LLMNRHoneypot) SetProfile(prof *profiles.HoneypotProfile) {
+	l.profile.Store(prof)
+}
+
+const (
+	llmnrTypeA   = 1
+	llmnrTypeANY = 255
+)
+
+type llmnrQuery struct {
+	name  string
+	qtype uint16
+}
+
+// parseLLMNRQuery validates the header and returns the single question. It
+// returns ok=false for responses (QR=1), non-zero opcodes, QDCOUNT != 1 and
+// malformed packets, which are dropped silently (no reflection loops).
+func parseLLMNRQuery(data []byte) (llmnrQuery, bool) {
+	if len(data) < 12 {
+		return llmnrQuery{}, false
+	}
+	if data[2]&0x80 != 0 || (data[2]>>3)&0x0F != 0 {
+		return llmnrQuery{}, false
+	}
+	if binary.BigEndian.Uint16(data[4:6]) != 1 {
+		return llmnrQuery{}, false
+	}
+	name := parseLLMNRName(data)
+	if name == "" {
+		return llmnrQuery{}, false
+	}
+	end := llmnrQuestionEnd(data)
+	if end < 0 {
+		return llmnrQuery{}, false
+	}
+	return llmnrQuery{name: name, qtype: binary.BigEndian.Uint16(data[end-4 : end-2])}, true
+}
+
 func (l *LLMNRHoneypot) handleDatagram(ctx context.Context, data []byte, srcAddr *net.UDPAddr) ([]byte, error) {
 	srcIP := srcAddr.IP.String()
 	srcPort := srcAddr.Port
 
-	queryName := parseLLMNRName(data)
-	if queryName == "" {
+	q, ok := parseLLMNRQuery(data)
+	if !ok {
 		return nil, nil
 	}
+
+	decoy := isDecoyName(l.profile.Load(), q.name)
+	answerable := decoy && (q.qtype == llmnrTypeA || q.qtype == llmnrTypeANY)
+	var respIP net.IP
+	if answerable {
+		respIP = answerIPv4(l.host, srcAddr)
+	}
+	answered := answerable && respIP != nil
 
 	l.baseService.LogEvent("llmnr_query", map[string]interface{}{
 		"src_ip":     srcIP,
 		"src_port":   srcPort,
-		"query_name": queryName,
-		"summary":    fmt.Sprintf("LLMNR query for %s", queryName),
+		"query_name": q.name,
+		"query_type": q.qtype,
+		"decoy_name": decoy,
+		"answered":   answered,
+		"summary":    fmt.Sprintf("LLMNR query for %s", q.name),
 	})
 
-	respIP := "127.0.0.1"
-	if l.host != "0.0.0.0" && l.host != "::" && l.host != "" {
-		respIP = l.host
+	if !answered {
+		return nil, nil
 	}
-
-	response := buildLLMNRResponse(data, respIP)
-	return response, nil
+	return buildLLMNRResponse(data, respIP.String()), nil
 }
 
 func parseLLMNRName(data []byte) string {
@@ -89,6 +139,9 @@ func parseLLMNRName(data []byte) string {
 		if length == 0 {
 			break
 		}
+		if length > 63 { // compression pointers / reserved label types
+			return ""
+		}
 		offset++
 		if offset+length > len(data) {
 			return ""
@@ -99,30 +152,44 @@ func parseLLMNRName(data []byte) string {
 	return strings.Join(labels, ".")
 }
 
-func buildLLMNRResponse(queryData []byte, ipAddrStr string) []byte {
-	if len(queryData) < 12 {
-		return nil
+// llmnrQuestionEnd returns the offset just past QTYPE/QCLASS of the first
+// question, or -1 if the packet is truncated.
+func llmnrQuestionEnd(data []byte) int {
+	if len(data) < 12 {
+		return -1
 	}
-	txID := queryData[0:2]
 	offset := 12
-	for offset < len(queryData) {
-		length := int(queryData[offset])
+	for {
+		if offset >= len(data) {
+			return -1
+		}
+		length := int(data[offset])
 		if length == 0 {
 			offset++
 			break
 		}
+		if length > 63 {
+			return -1
+		}
 		offset += length + 1
 	}
-	questionEnd := offset + 4
-	if questionEnd > len(queryData) {
+	if offset+4 > len(data) {
+		return -1
+	}
+	return offset + 4
+}
+
+func buildLLMNRResponse(queryData []byte, ipAddrStr string) []byte {
+	questionEnd := llmnrQuestionEnd(queryData)
+	if questionEnd < 0 {
 		return nil
 	}
+	txID := queryData[0:2]
 	questionSec := queryData[12:questionEnd]
 
-	ip := net.ParseIP(ipAddrStr)
-	ipBytes := ip.To4()
+	ipBytes := net.ParseIP(ipAddrStr).To4()
 	if ipBytes == nil {
-		ipBytes = []byte{127, 0, 0, 1}
+		return nil
 	}
 
 	header := []byte{
@@ -150,7 +217,7 @@ func buildLLMNRResponse(queryData []byte, ipAddrStr string) []byte {
 
 func init() {
 	services.Registry["llmnr"] = func(name, host string, port int, el *logger.EventLogger, ds *defense.DefenseSystem, prof *profiles.HoneypotProfile) services.HoneypotService {
-		return NewLLMNRHoneypot(name, host, port, el, ds)
+		return NewLLMNRHoneypot(name, host, port, el, ds, prof)
 	}
 }
 

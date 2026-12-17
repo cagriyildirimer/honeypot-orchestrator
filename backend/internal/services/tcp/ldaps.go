@@ -1,15 +1,15 @@
 package tcp
 
 import (
-	"honeypot-orchestrator/backend/internal/profiles"
 	"context"
 	"fmt"
+	"honeypot-orchestrator/backend/internal/profiles"
 	"net"
 	"time"
 
 	"honeypot-orchestrator/backend/internal/defense"
-	"honeypot-orchestrator/backend/internal/services"
 	"honeypot-orchestrator/backend/internal/logger"
+	"honeypot-orchestrator/backend/internal/services"
 )
 
 type LDAPSHoneypot struct {

@@ -4,19 +4,20 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"net"
 	"strings"
 	"time"
 
 	"honeypot-orchestrator/backend/internal/defense"
-	"honeypot-orchestrator/backend/internal/services"
 	"honeypot-orchestrator/backend/internal/logger"
 	"honeypot-orchestrator/backend/internal/profiles"
+	"honeypot-orchestrator/backend/internal/services"
 )
 
 type NetBIOSHoneypot struct {
 	baseService *services.BaseTCPService
-	profile     *profiles.HoneypotProfile
+	profile     services.ProfileHolder
 }
 
 func NewNetBIOSHoneypot(
@@ -27,7 +28,8 @@ func NewNetBIOSHoneypot(
 	ds *defense.DefenseSystem,
 	initialProfile *profiles.HoneypotProfile,
 ) *NetBIOSHoneypot {
-	n := &NetBIOSHoneypot{profile: initialProfile}
+	n := &NetBIOSHoneypot{}
+	n.profile.Store(initialProfile)
 	n.baseService = services.NewBaseTCPService(name, host, port, el, ds, n.handleClient)
 	return n
 }
@@ -57,7 +59,7 @@ func (n *NetBIOSHoneypot) Proto() string {
 }
 
 func (n *NetBIOSHoneypot) SetProfile(prof *profiles.HoneypotProfile) {
-	n.profile = prof
+	n.profile.Store(prof)
 }
 
 func (n *NetBIOSHoneypot) handleClient(ctx context.Context, conn net.Conn) error {
@@ -68,6 +70,7 @@ func (n *NetBIOSHoneypot) handleClient(ctx context.Context, conn net.Conn) error
 	}
 	srcIP := tcpAddr.IP.String()
 	srcPort := tcpAddr.Port
+	prof := n.profile.Load()
 
 	n.baseService.LogEvent("connection", map[string]interface{}{
 		"src_ip":   srcIP,
@@ -76,7 +79,7 @@ func (n *NetBIOSHoneypot) handleClient(ctx context.Context, conn net.Conn) error
 
 	conn.SetReadDeadline(time.Now().Add(10 * time.Second))
 	header := make([]byte, 4)
-	if _, err := conn.Read(header); err != nil {
+	if _, err := io.ReadFull(conn, header); err != nil {
 		return err
 	}
 
@@ -90,7 +93,7 @@ func (n *NetBIOSHoneypot) handleClient(ctx context.Context, conn net.Conn) error
 
 	payload := make([]byte, payloadLength)
 	if payloadLength > 0 {
-		if _, err := conn.Read(payload); err != nil {
+		if _, err := io.ReadFull(conn, payload); err != nil {
 			return err
 		}
 	}
@@ -130,25 +133,23 @@ func (n *NetBIOSHoneypot) handleClient(ctx context.Context, conn net.Conn) error
 			"summary":  "NetBIOS received direct SMB1 negotiate request.",
 		})
 
-		fullPacket := append(header, payload...)
-		smb1Request, err := parseSMB1Header(fullPacket)
+		// parseSMB1Header expects the SMB header at offset zero; the four-byte
+		// NBSS framing header has already been consumed above.
+		smb1Request, err := parseSMB1Header(payload)
 		if err == nil {
-			challenge, _ := hexToBytes(n.profile.SMB.NtlmChallenge)
-			if len(challenge) == 0 {
-				challenge = []byte{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88}
-			}
+			challenge := newNTLMChallenge()
 			smbResp := buildSMB1NegotiateResponse(
 				smb1Request.multiplexID,
 				smb1Request.processID,
 				smb1Request.userID,
 				smb1Request.treeID,
 				challenge,
-				n.profile.SMB.Domain,
+				prof.SMB.Domain,
 			)
 
-			respLen := len(smbResp)
-			nbssHeader := []byte{0x00, byte(respLen >> 16 & 0xFF), byte(respLen >> 8 & 0xFF), byte(respLen & 0xFF)}
-			_, _ = conn.Write(append(nbssHeader, smbResp...))
+			if err := writeNbssFrame(conn, smbResp); err != nil {
+				return err
+			}
 		}
 	} else {
 		_, _ = conn.Write([]byte{0x83, 0x00, 0x00, 0x01, 0x80})

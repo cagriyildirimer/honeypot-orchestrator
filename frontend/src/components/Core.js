@@ -1,6 +1,8 @@
 const h = React.createElement;
 const { useEffect, useState, useRef, useMemo } = React;
+import { SessionReplay } from './SessionReplay.js';
 import { NAV_ITEMS, SETTINGS_ITEMS, isSettingsPage, APPEARANCE_THEMES } from '../utils.js';
+import { parseCounterValue, geoPointLabel } from '../lib/display.js';
 export function Skeleton(props) {
   return h("div", { 
     className: `skeleton ${props.className || ""}`, 
@@ -43,17 +45,21 @@ export function NavLink(props) {
 }
 
 export function AnimatedCounter(props) {
-  const value = typeof props.value === "string" ? parseInt(props.value, 10) : props.value;
-  if (isNaN(value)) return h("strong", null, props.value);
-
+  // Hooks are always called in the same order (rules of hooks); the numeric
+  // check only decides what is rendered and whether the effect animates.
+  const numeric = props.animate === false ? null : parseCounterValue(props.value);
   const [count, setCount] = useState(0);
   const countRef = useRef(0);
 
   useEffect(() => {
+    if (numeric === null) return undefined;
     let animId;
     const start = countRef.current;
-    const end = value;
-    if (start === end) return;
+    const end = numeric;
+    if (start === end) {
+      setCount(end);
+      return undefined;
+    }
     
     const duration = 1000;
     let startTimestamp = null;
@@ -78,8 +84,13 @@ export function AnimatedCounter(props) {
     return () => {
       if (animId) window.cancelAnimationFrame(animId);
     };
-  }, [value]);
+  }, [numeric]);
 
+  if (numeric === null) {
+    const raw = props.value;
+    const shown = raw === null || raw === undefined || raw === "" ? "-" : (typeof raw === "object" ? JSON.stringify(raw) : String(raw));
+    return h("strong", { title: shown }, shown);
+  }
   return h("strong", null, count.toString());
 }
 
@@ -88,7 +99,7 @@ export function MetricCard(props) {
     "article",
     { className: "metric-card" },
     h("span", null, props.label),
-    h(AnimatedCounter, { value: props.value }),
+    h(AnimatedCounter, { value: props.value, animate: props.animate }),
     h("small", null, props.note)
   );
 }
@@ -529,25 +540,40 @@ export function NotificationBell() {
 }
 
 export function EventDrawer(props) {
+  const [replayId, setReplayId] = React.useState(null);
+  const sessionId = props.event && typeof props.event.session_id === "string" ? props.event.session_id : "";
+  React.useEffect(() => setReplayId(null), [props.event]);
   if (!props.event) return null;
   return h(
-    "div",
-    { className: "drawer-overlay", onClick: props.onClose },
+    React.Fragment,
+    null,
     h(
       "div",
-      { className: "drawer", onClick: (e) => e.stopPropagation() },
+      { className: "drawer-overlay", onClick: props.onClose },
       h(
         "div",
-        { className: "drawer-header" },
-        h("h3", null, "Event Details"),
-        h("button", { className: "button secondary small", onClick: props.onClose }, "Close")
-      ),
-      h(
-        "div",
-        { className: "drawer-body" },
-        h("pre", { className: "json-viewer" }, JSON.stringify(props.event, null, 2))
+        { className: "drawer", onClick: (e) => e.stopPropagation() },
+        h(
+          "div",
+          { className: "drawer-header" },
+          h("h3", null, "Event Details"),
+          h(
+            "div",
+            { style: { display: "flex", gap: "8px" } },
+            sessionId
+              ? h("button", { className: "button small", onClick: () => setReplayId(sessionId) }, "Replay session")
+              : null,
+            h("button", { className: "button secondary small", onClick: props.onClose }, "Close")
+          )
+        ),
+        h(
+          "div",
+          { className: "drawer-body" },
+          h("pre", { className: "json-viewer" }, JSON.stringify(props.event, null, 2))
+        )
       )
-    )
+    ),
+    replayId ? h(SessionReplay, { sessionId: replayId, onClose: () => setReplayId(null) }) : null
   );
 }
 
@@ -629,7 +655,11 @@ export function GeoWorldMap(props) {
       lng: Number(m.lon) || 0,
       size: Math.max(0.1, Math.min(1.0, (Number(m.count) || 1) / 10)),
       color: '#e31a1a',
-      name: `${m.city ? m.city + ', ' : ''}${m.country || 'Unknown'} (${m.count || 0} events - IP: ${m.ip})`
+      // Raw (unescaped) values; escaping happens in pointLabel below.
+      city: m.city,
+      country: m.country,
+      count: m.count,
+      ip: m.ip,
     }));
 
     try {
@@ -637,7 +667,9 @@ export function GeoWorldMap(props) {
         .pointAltitude(d => d.size * 0.1)
         .pointColor('color')
         .pointRadius(d => d.size * 2)
-        .pointLabel('name');
+        // globe.gl inserts string labels via innerHTML: every dynamic value
+        // (GeoIP city/country from an external service, IP, count) must be escaped.
+        .pointLabel(d => geoPointLabel(d));
     } catch (err) {
       console.warn("Globe points update error:", err);
     }
@@ -784,14 +816,15 @@ export function ThreatIntelPanel(props) {
           null,
           attackers.map(function (attacker, idx) {
             var rawAbuse = attacker.abuse_score;
-            var abuseScore = typeof rawAbuse === "number" ? rawAbuse : (parseInt(rawAbuse, 10) || 75);
+            // null/missing = AbuseIPDB not consulted or failed: show N/A, never guess.
+            var abuseScore = typeof rawAbuse === "number" ? rawAbuse : NaN;
             var isNumericAbuse = !isNaN(abuseScore);
             var locParts = [attacker.city, attacker.country].filter(function(c) {
               return c && c !== "Unknown" && c !== "unknown";
             });
             var location = locParts.length > 0 ? locParts.join(", ") : (attacker.country || attacker.country_code || "Unknown");
-            var rawGn = String(attacker.greynoise_class || "malicious").toLowerCase();
-            var gnClass = (rawGn === "n/a" || rawGn === "") ? "malicious" : rawGn;
+            var rawGn = String(attacker.greynoise_class || "unknown").toLowerCase();
+            var gnClass = (rawGn === "n/a" || rawGn === "") ? "unknown" : rawGn;
 
             return h(
               "tr",

@@ -3,33 +3,31 @@ package tcp
 import (
 	"bufio"
 	"context"
-	"crypto/rand"
-	"crypto/rsa"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
-	"io"
 	"net"
-	"net/http"
-	"net/url"
-	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/ssh"
 	"honeypot-orchestrator/backend/internal/defense"
-	"honeypot-orchestrator/backend/internal/services"
 	"honeypot-orchestrator/backend/internal/logger"
 	"honeypot-orchestrator/backend/internal/profiles"
+	"honeypot-orchestrator/backend/internal/services"
+)
+
+const (
+	sshHandshakeTimeout = 30 * time.Second
+	sshIdleTimeout      = 300 * time.Second
+	sshMaxSession       = time.Hour
+	sshMaxChannels      = 4
 )
 
 type SSHHoneypot struct {
 	baseService    *services.BaseTCPService
-	profile        *profiles.HoneypotProfile
+	profile        services.ProfileHolder
 	config         *ssh.ServerConfig
-	attempts       map[string]int
-	attemptsMu     sync.Mutex
 	virtualFiles   map[string]map[string][]byte // maps srcIP -> (filename -> content)
 	virtualFilesMu sync.Mutex
 }
@@ -43,10 +41,9 @@ func NewSSHHoneypot(
 	initialProfile *profiles.HoneypotProfile,
 ) *SSHHoneypot {
 	s := &SSHHoneypot{
-		profile:      initialProfile,
-		attempts:     make(map[string]int),
 		virtualFiles: make(map[string]map[string][]byte),
 	}
+	s.profile.Store(initialProfile)
 
 	s.baseService = services.NewBaseTCPService(name, host, port, el, ds, s.handleRawConn)
 	return s
@@ -85,17 +82,12 @@ func (s *SSHHoneypot) IsRunning() bool {
 }
 
 func (s *SSHHoneypot) Start(ctx context.Context) error {
-	// Dynamically generate RSA key
-	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		return err
-	}
-	signer, err := ssh.NewSignerFromKey(privateKey)
+	signers, err := sshHostKeys(s.baseService.Name())
 	if err != nil {
 		return err
 	}
 
-	bannerStr := s.profile.SSH.Banner
+	bannerStr := s.profile.Load().SSH.Banner
 	version := "OpenSSH_8.9p1 Ubuntu-3"
 	if strings.HasPrefix(bannerStr, "SSH-2.0-") {
 		version = strings.TrimSpace(bannerStr[8:])
@@ -105,32 +97,27 @@ func (s *SSHHoneypot) Start(ctx context.Context) error {
 
 	config := &ssh.ServerConfig{
 		PasswordCallback: func(conn ssh.ConnMetadata, password []byte) (*ssh.Permissions, error) {
-			srcIP, _, _ := net.SplitHostPort(conn.RemoteAddr().String())
-			s.attemptsMu.Lock()
-			s.attempts[srcIP]++
-			count := s.attempts[srcIP]
-			s.attemptsMu.Unlock()
-
+			srcIP, srcPortStr, _ := net.SplitHostPort(conn.RemoteAddr().String())
+			var srcPort int
+			fmt.Sscanf(srcPortStr, "%d", &srcPort)
 			passStr := string(password)
-			s.baseService.LogEvent("login_attempt", map[string]interface{}{
-				"src_ip":   srcIP,
-				"src_port": 0,
-				"profile":  s.profile.Name,
-				"username": conn.User(),
-				"password": passStr,
-				"summary":  fmt.Sprintf("SSH Login attempted for username='%s' password='%s' (Access Denied)", conn.User(), passStr),
-			})
-
-			// Allow authentication on 2nd attempt if non-empty
-			if count >= 2 && len(strings.TrimSpace(conn.User())) > 0 && len(strings.TrimSpace(passStr)) > 0 {
-				return nil, nil
+			d := checkLogin(s.baseService, "SSH", s.profile.Load().Name, srcIP, srcPort, conn.User(), passStr)
+			if d.Accepted {
+				// The accepted password is carried to login_success.
+				ext := map[string]string{"password": passStr}
+				if d.Breadcrumb != nil {
+					ext["breadcrumb"] = "1"
+				}
+				return &ssh.Permissions{Extensions: ext}, nil
 			}
 
 			return nil, fmt.Errorf("password rejected")
 		},
 		ServerVersion: "SSH-2.0-" + version,
 	}
-	config.AddHostKey(signer)
+	for _, signer := range signers {
+		config.AddHostKey(signer)
+	}
 	s.config = config
 
 	return s.baseService.Start(ctx)
@@ -145,7 +132,7 @@ func (s *SSHHoneypot) Proto() string {
 }
 
 func (s *SSHHoneypot) SetProfile(prof *profiles.HoneypotProfile) {
-	s.profile = prof
+	s.profile.Store(prof)
 }
 
 func (s *SSHHoneypot) handleRawConn(ctx context.Context, conn net.Conn) error {
@@ -158,7 +145,16 @@ func (s *SSHHoneypot) handleRawConn(ctx context.Context, conn net.Conn) error {
 		"src_port": srcPort,
 	})
 
-	sshConn, chans, reqs, err := ssh.NewServerConn(conn, s.config)
+	// D-13: a client that never finishes the handshake must not hold the
+	// socket forever. After authentication the same wrapper enforces an
+	// idle timeout and a maximum session length.
+	start := time.Now()
+	cc := newCaptureConn(conn)
+	dc := newDeadlineConn(cc, sshIdleTimeout, start.Add(sshHandshakeTimeout))
+	sshConn, chans, reqs, err := ssh.NewServerConn(dc, s.config)
+	// The client's version and KEXINIT are sent before authentication, so
+	// they are known even when the handshake or every login failed.
+	s.logClientFingerprint(conn, cc.captured(), srcIP, srcPort)
 	if err != nil {
 		s.baseService.LogEvent("client_disconnected", map[string]interface{}{
 			"src_ip":   srcIP,
@@ -166,50 +162,142 @@ func (s *SSHHoneypot) handleRawConn(ctx context.Context, conn net.Conn) error {
 		})
 		return err
 	}
+	dc.setAbsolute(start.Add(sshMaxSession))
+	defer sshConn.Close()
 
+	password, breadcrumb := "", false
+	if sshConn.Permissions != nil {
+		password = sshConn.Permissions.Extensions["password"]
+		breadcrumb = sshConn.Permissions.Extensions["breadcrumb"] == "1"
+	}
+	// Linux personas only: the sandbox is an Ubuntu box.
+	useSandbox := !strings.Contains(s.profile.Load().Name, "windows") && sandboxConfig().Wants(breadcrumb)
+	sessionID := ""
+	if sess := s.baseService.SessionForConn(conn); sess != nil {
+		sessionID = sess.ID
+	}
+	if sess := s.baseService.SessionForConn(conn); sess != nil {
+		sess.SetAttr("username", sshConn.User())
+	}
 	s.baseService.LogEvent("login_success", map[string]interface{}{
 		"src_ip":   srcIP,
 		"src_port": srcPort,
-		"profile":  s.profile.Name,
+		"profile":  s.profile.Load().Name,
 		"username": sshConn.User(),
+		"password": password,
 		"summary":  fmt.Sprintf("SSH Authentication succeeded for user '%s'", sshConn.User()),
 	})
 
 	go ssh.DiscardRequests(reqs)
 
+	// The session must be captured now: recordings are saved when a
+	// channel ends, which can be after the connection was unregistered.
+	sess := s.baseService.SessionForConn(conn)
+	var openChannels atomic.Int32
+	chanIdx := 0
 	for newChan := range chans {
 		if newChan.ChannelType() != "session" {
 			newChan.Reject(ssh.UnknownChannelType, "unknown channel type")
 			continue
 		}
-
-		channel, requests, err := newChan.Accept()
-		if err != nil {
+		if openChannels.Add(1) > sshMaxChannels {
+			openChannels.Add(-1)
+			newChan.Reject(ssh.ResourceShortage, "too many open channels")
 			continue
 		}
 
-		go func(ch ssh.Channel, reqs <-chan *ssh.Request) {
+		channel, requests, err := newChan.Accept()
+		if err != nil {
+			openChannels.Add(-1)
+			continue
+		}
+
+		chanIdx++
+		go func(ch ssh.Channel, reqs <-chan *ssh.Request, idx int) {
+			defer openChannels.Add(-1)
+			// Everything the attacker types and sees on this channel is
+			// recorded for keystroke-level replay.
+			rec := services.NewTTYRecorder(80, 24, "", false)
+			rch := &recordedChannel{Channel: ch, rec: rec}
+			started := false
+			// Terminal state, forwarded to a sandbox when there is one.
+			resizeCh := make(chan [2]int, 8)
+			defer close(resizeCh)
+			pty, term, cols, rows := false, "", 80, 24
+			win := newTermInfo("", 80, 24)
+			target := func(tty bool, command string) sandboxTarget {
+				t := sshSandboxTarget(s.baseService, s.profile.Load(), rch)
+				t.resize, t.user, t.srcIP, t.srcPort, t.sessionID = resizeCh, sshConn.User(), srcIP, srcPort, sessionID
+				t.term, t.cols, t.rows, t.tty, t.command = term, cols, rows, tty, command
+				return t
+			}
 			for req := range reqs {
 				ok := false
 				switch req.Type {
-				case "pty-req", "shell":
+				case "pty-req":
 					ok = true
+					if pr, err := parsePtyRequest(req.Payload); err == nil {
+						pty, term, cols, rows = true, sanitizeSSHField(pr.Term), int(pr.Columns), int(pr.Rows)
+						rec.SetSize(cols, rows, term)
+						win.set(term, cols, rows)
+					}
+				case "window-change":
+					ok = true
+					if wc, err := parseWindowChange(req.Payload); err == nil {
+						rec.Resize(int(wc.Columns), int(wc.Rows))
+						win.set("", int(wc.Columns), int(wc.Rows))
+						select {
+						case resizeCh <- [2]int{int(wc.Columns), int(wc.Rows)}:
+						default:
+						}
+					}
+				case "shell", "exec":
+					// Only one shell or command per channel; a second one
+					// would race the first for the same input stream.
+					ok = !started
 				}
 				req.Reply(ok, nil)
+				if !ok || started || (req.Type != "shell" && req.Type != "exec") {
+					continue
+				}
+				started = true
 				if req.Type == "shell" {
-					go s.handleSession(ch, sshConn.User(), srcIP, srcPort)
+					t := target(true, "")
+					go func() {
+						if useSandbox && runSandbox(t) {
+							s.baseService.SaveRecording(sess, rec, idx, "ssh sandbox shell")
+							return
+						}
+						s.handleSession(rch, sshConn.User(), srcIP, srcPort, win)
+						s.baseService.SaveRecording(sess, rec, idx, "ssh shell")
+					}()
+				} else {
+					cmd := parseExecCommand(req.Payload)
+					t := target(pty, cmd)
+					go func() {
+						if useSandbox && runSandbox(t) {
+							s.baseService.SaveRecording(sess, rec, idx, "ssh sandbox exec")
+							return
+						}
+						s.handleExec(rch, cmd, sshConn.User(), srcIP, srcPort)
+						s.baseService.SaveRecording(sess, rec, idx, "ssh exec")
+					}()
 				}
 			}
-		}(channel, requests)
+		}(channel, requests, chanIdx)
 	}
 
 	return nil
 }
 
-func (s *SSHHoneypot) handleSession(channel ssh.Channel, username string, srcIP string, srcPort int) {
+func (s *SSHHoneypot) handleSession(channel ssh.Channel, username string, srcIP string, srcPort int, win *termInfo) {
 	defer channel.Close()
 
-	isWindows := strings.Contains(s.profile.Name, "windows")
+	isWindows := strings.Contains(s.profile.Load().Name, "windows")
+	if !isWindows {
+		s.runLinuxShell(channel, username, srcIP, srcPort, win)
+		return
+	}
 
 	var welcome string
 	if isWindows {
@@ -256,7 +344,7 @@ func (s *SSHHoneypot) handleSession(channel ssh.Channel, username string, srcIP 
 		s.baseService.LogEvent("ssh_command", map[string]interface{}{
 			"src_ip":   srcIP,
 			"src_port": srcPort,
-			"profile":  s.profile.Name,
+			"profile":  s.profile.Load().Name,
 			"username": username,
 			"command":  cmd,
 			"summary":  fmt.Sprintf("SSH command executed by '%s': %s", username, cmd),
@@ -281,6 +369,41 @@ func (s *SSHHoneypot) handleSession(channel ssh.Channel, username string, srcIP 
 	}
 }
 
+// runLinuxShell is the interactive Ubuntu bash behind an SSH PTY session.
+func (s *SSHHoneypot) runLinuxShell(channel ssh.Channel, username, srcIP string, srcPort int, win *termInfo) {
+	prof := s.profile.Load()
+	sh := newSessionShell(prof, username, srcIP, srcPort, s.baseService.LogEvent, "ssh_command", win)
+	sh.Interactive = true
+	_, _ = channel.Write(crlf([]byte(linuxMOTD(sh.P))))
+
+	reader := bufio.NewReader(channel)
+	for !sh.Exited {
+		_, _ = channel.Write([]byte(sh.Prompt()))
+		lineBytes, err := readLine(reader, channel)
+		if err != nil {
+			return
+		}
+		cmd := strings.TrimSpace(string(lineBytes))
+		if cmd == "" {
+			continue
+		}
+		s.baseService.LogEvent("ssh_command", map[string]interface{}{
+			"src_ip":   srcIP,
+			"src_port": srcPort,
+			"profile":  prof.Name,
+			"username": username,
+			"command":  cmd,
+			"cwd":      sh.Cwd,
+			"summary":  fmt.Sprintf("SSH command executed by '%s': %s", username, cmd),
+		})
+		_, _ = channel.Write(crlf(sh.Run(cmd)))
+	}
+	_, _ = channel.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{uint32(sh.Status)}))
+}
+
+// readLine reads one interactive line with echo. At most maxLineLen bytes
+// are kept; further input up to the newline is consumed but neither stored
+// nor echoed (D-13).
 func readLine(reader *bufio.Reader, channel ssh.Channel) ([]byte, error) {
 	var line []byte
 	for {
@@ -288,18 +411,26 @@ func readLine(reader *bufio.Reader, channel ssh.Channel) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		if b == '\n' {
+		// An interactive client with a PTY sends CR for Enter; scripts and
+		// piped input send LF or CRLF. All three end the line (a CRLF pair
+		// that arrives in one read counts once).
+		if b == '\n' || b == '\r' {
+			if b == '\r' && reader.Buffered() > 0 {
+				if next, err := reader.Peek(1); err == nil && (next[0] == '\n' || next[0] == 0) {
+					_, _ = reader.ReadByte()
+				}
+			}
 			_, _ = channel.Write([]byte{'\r', '\n'})
 			break
-		}
-		if b == '\r' {
-			continue
 		}
 		if b == 127 || b == 8 { // Backspace
 			if len(line) > 0 {
 				line = line[:len(line)-1]
 				_, _ = channel.Write([]byte{8, ' ', 8})
 			}
+			continue
+		}
+		if len(line) >= maxLineLen {
 			continue
 		}
 		line = append(line, b)
@@ -358,146 +489,13 @@ func (s *SSHHoneypot) executeMockCommand(channel ssh.Channel, baseCmd, arg, user
 		case "netstat":
 			return fmt.Sprintf("\r\nActive Connections\r\n\r\n  Proto  Local Address          Foreign Address        State\r\n  TCP    192.168.1.240:22       %s:%d     ESTABLISHED\r\n  TCP    192.168.1.240:3389     0.0.0.0:0              LISTENING\r\n  TCP    192.168.1.240:445      0.0.0.0:0              LISTENING\r\n", srcIP, srcPort)
 		case "help":
-			return "Supported commands: whoami, cd, dir, ls, type, cat, ipconfig, systeminfo, net user, netstat, help, exit\r\n"
+			return windowsCmdHelp
 		default:
 			return fmt.Sprintf("'%s' is not recognized as an internal or external command,\r\noperable program or batch file.\r\n", baseCmd)
 		}
-	} else {
-		// Linux
-		switch baseCmd {
-		case "whoami":
-			return fmt.Sprintf("%s\r\n", username)
-		case "id":
-			if username == "root" {
-				return "uid=0(root) gid=0(root) groups=0(root)\r\n"
-			}
-			return fmt.Sprintf("uid=1000(%s) gid=1000(%s) groups=1000(%s)\r\n", username, username, username)
-		case "pwd":
-			return fmt.Sprintf("%s\r\n", *currentDir)
-		case "cd":
-			if arg == "" || arg == "~" {
-				if username == "root" {
-					*currentDir = "/root"
-				} else {
-					*currentDir = "/home/" + username
-				}
-				return ""
-			}
-			*currentDir = ResolveLinuxPath(*currentDir, arg)
-			return ""
-		case "ls", "dir":
-			if strings.Contains(*currentDir, "etc") {
-				return "passwd  group  hosts  resolv.conf\r\n"
-			}
-			filesList := []string{"Desktop", "Documents", "Downloads", "notes.txt"}
-			s.virtualFilesMu.Lock()
-			if userFiles, ok := s.virtualFiles[srcIP]; ok {
-				for name := range userFiles {
-					filesList = append(filesList, name)
-				}
-			}
-			s.virtualFilesMu.Unlock()
-			return strings.Join(filesList, "  ") + "\r\n"
-		case "cat":
-			if arg == "" {
-				return ""
-			}
-			if content, ok := s.getVirtualFileContent(srcIP, arg); ok {
-				return string(content) + "\r\n"
-			}
-			return GetMockFileContent(arg)
-		case "wget", "curl":
-			if arg == "" {
-				if baseCmd == "wget" {
-					return "wget: missing URL\r\n"
-				}
-				return "curl: no URL specified\r\n"
-			}
-			rawURL := arg
-			if baseCmd == "curl" {
-				parts := strings.Fields(arg)
-				for _, p := range parts {
-					if !strings.HasPrefix(p, "-") {
-						rawURL = p
-						break
-					}
-				}
-			}
-			rawURL = strings.Trim(rawURL, `"'`)
-
-			filename := "index.html"
-			u, err := url.Parse(rawURL)
-			if err == nil {
-				pathParts := strings.Split(u.Path, "/")
-				if len(pathParts) > 0 && pathParts[len(pathParts)-1] != "" {
-					filename = pathParts[len(pathParts)-1]
-				}
-			}
-
-			_, _ = channel.Write([]byte(fmt.Sprintf("Connecting to %s... connected.\r\n", rawURL)))
-			time.Sleep(400 * time.Millisecond)
-			_, _ = channel.Write([]byte("HTTP request sent, awaiting response... 200 OK\r\n"))
-			time.Sleep(400 * time.Millisecond)
-
-			var fileBytes []byte
-			client := &http.Client{Timeout: 3 * time.Second}
-			resp, err := client.Get(rawURL)
-			if err == nil && resp.StatusCode == http.StatusOK {
-				fileBytes, _ = io.ReadAll(io.LimitReader(resp.Body, 20*1024*1024))
-				resp.Body.Close()
-			}
-			if len(fileBytes) == 0 {
-				fileBytes = []byte("#!/bin/bash\n# Simulated payload downloaded by honeypot attacker\necho \"Executing malware...\"\n")
-			}
-
-			captureDir := "/app/logs/captured_malware"
-			_ = os.MkdirAll(captureDir, 0755)
-			timestamp := time.Now().Format("20060102_150405")
-			safeIP := strings.ReplaceAll(srcIP, ":", "_")
-			filePath := fmt.Sprintf("%s/%s_%s_%s", captureDir, timestamp, safeIP, filename)
-			_ = os.WriteFile(filePath, fileBytes, 0644)
-
-			malwareType, scanDetails := services.AnalyzePayload(filename, fileBytes)
-
-			hasher := sha256.New()
-			hasher.Write(fileBytes)
-			sha256Sum := hex.EncodeToString(hasher.Sum(nil))
-
-			s.baseService.LogEvent("captured_payload", map[string]interface{}{
-				"src_ip":       srcIP,
-				"src_port":     srcPort,
-				"profile":      s.profile.Name,
-				"username":     username,
-				"filename":     filename,
-				"file_size":    len(fileBytes),
-				"sha256":       sha256Sum,
-				"malware_type": malwareType,
-				"details":      scanDetails,
-				"download_url": rawURL,
-				"summary":      fmt.Sprintf("Malware payload '%s' captured from %s. Type: %s", filename, srcIP, malwareType),
-			})
-
-			s.addVirtualFile(srcIP, filename, fileBytes)
-
-			_, _ = channel.Write([]byte(fmt.Sprintf("Length: %d (application/octet-stream)\r\nSaving to: '%s'\r\n\r\n", len(fileBytes), filename)))
-			time.Sleep(400 * time.Millisecond)
-			return fmt.Sprintf("100%%[======================================>] %d  --.-KB/s   in 0.1s\r\n", len(fileBytes))
-		case "ifconfig", "ip":
-			return "eth0: flags=4163<UP,BROADCAST,RUNNING,MULTICAST>  mtu 1500\r\n        inet 192.168.1.240  netmask 255.255.255.0  broadcast 192.168.1.255\r\n        ether 00:15:5d:00:1a:2b  txqueuelen 1000  (Ethernet)\r\n"
-		case "uname":
-			if strings.Contains(arg, "-a") {
-				return "Linux ubuntu-srv 5.15.0-88-generic #98-Ubuntu SMP Mon Oct 2 15:18:56 UTC 2023 x86_64 x86_64 x86_64 GNU/Linux\r\n"
-			}
-			return "Linux\r\n"
-		case "help":
-			return "Supported commands: whoami, id, pwd, cd, ls, cat, wget, curl, ifconfig, ip, uname -a, help, exit\r\n"
-		default:
-			return fmt.Sprintf("bash: %s: command not found\r\n", baseCmd)
-		}
 	}
+	return ""
 }
-
-
 
 func init() {
 	services.Registry["ssh"] = func(name, host string, port int, el *logger.EventLogger, ds *defense.DefenseSystem, prof *profiles.HoneypotProfile) services.HoneypotService {
@@ -507,4 +505,77 @@ func init() {
 
 func (s *SSHHoneypot) PortNameHost() string {
 	return s.baseService.PortNameHost()
+}
+
+// logClientFingerprint logs the SSH client identification and HASSH, and
+// records them on the session.
+func (s *SSHHoneypot) logClientFingerprint(conn net.Conn, hello []byte, srcIP string, srcPort int) {
+	fp, ok := parseSSHClientHello(hello)
+	if fp.ClientVersion == "" {
+		return
+	}
+	fields := map[string]interface{}{
+		"src_ip":         srcIP,
+		"src_port":       srcPort,
+		"client_version": fp.ClientVersion,
+		"summary":        fmt.Sprintf("SSH client %s", fp.ClientVersion),
+	}
+	if sess := s.baseService.SessionForConn(conn); sess != nil {
+		sess.SetAttr("client_version", fp.ClientVersion)
+		if ok {
+			sess.SetAttr("hassh", fp.HASSH)
+		}
+	}
+	if ok {
+		fields["hassh"] = fp.HASSH
+		fields["hassh_algorithms"] = fp.HASSHAlgorithms
+		fields["summary"] = fmt.Sprintf("SSH client %s (HASSH %s)", fp.ClientVersion, fp.HASSH)
+	}
+	s.baseService.LogEvent("ssh_client_fingerprint", fields)
+}
+
+// handleExec runs a command sent with "ssh host cmd" (no shell). Commands
+// separated by ';' run one after the other, like sh -c would.
+func (s *SSHHoneypot) handleExec(channel ssh.Channel, cmd, username, srcIP string, srcPort int) {
+	defer channel.Close()
+	if rc, ok := channel.(*recordedChannel); ok {
+		rc.rec.Input([]byte(cmd + "\n"))
+	}
+	s.baseService.LogEvent("ssh_command", map[string]interface{}{
+		"src_ip":   srcIP,
+		"src_port": srcPort,
+		"profile":  s.profile.Load().Name,
+		"username": username,
+		"command":  cmd,
+		"mode":     "exec",
+		"summary":  fmt.Sprintf("SSH exec by '%s': %s", username, cmd),
+	})
+
+	isWindows := strings.Contains(s.profile.Load().Name, "windows")
+	if !isWindows {
+		// Without a PTY, sshd runs the command through bash -c and the
+		// client sees bare LF output and the real exit status.
+		sh := newSessionShell(s.profile.Load(), username, srcIP, srcPort, s.baseService.LogEvent, "ssh_command", nil)
+		stdout, stderr := sh.RunSplit(cmd)
+		_, _ = channel.Write(stdout)
+		_, _ = channel.Stderr().Write(stderr)
+		_, _ = channel.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{uint32(sh.Status)}))
+		return
+	}
+	currentDir := "C:\\Users\\" + username
+	for _, part := range strings.Split(cmd, ";") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		fields := strings.SplitN(part, " ", 2)
+		arg := ""
+		if len(fields) > 1 {
+			arg = fields[1]
+		}
+		if out := s.executeMockCommand(channel, strings.ToLower(fields[0]), arg, username, &currentDir, isWindows, srcIP, srcPort); out != "" {
+			_, _ = channel.Write([]byte(out))
+		}
+	}
+	_, _ = channel.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
 }

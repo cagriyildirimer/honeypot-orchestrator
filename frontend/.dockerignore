@@ -1,0 +1,17 @@
+# Build context: ./frontend (see docker-compose*.yml)
+# Local node_modules/dist must never overwrite what `npm install`/`npm run build`
+# produce inside the image (native binaries differ per platform).
+node_modules
+dist
+.git
+.claude
+.idea
+.vscode
+.env
+.env.*
+Dockerfile
+.dockerignore
+*.md
+npm-debug.log*
+.npm
+.vite

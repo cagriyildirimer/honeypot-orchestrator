@@ -36,31 +36,6 @@ func ResolveWindowsPath(current, target string) string {
 	return strings.Join(resolved, "\\")
 }
 
-func ResolveLinuxPath(current, target string) string {
-	var parts []string
-	if strings.HasPrefix(target, "/") {
-		parts = strings.Split(target, "/")
-	} else {
-		parts = append(strings.Split(current, "/"), strings.Split(target, "/")...)
-	}
-
-	var resolved []string
-	for _, p := range parts {
-		p = strings.TrimSpace(p)
-		if p == "." || p == "" {
-			continue
-		}
-		if p == ".." {
-			if len(resolved) > 0 {
-				resolved = resolved[:len(resolved)-1]
-			}
-		} else {
-			resolved = append(resolved, p)
-		}
-	}
-	return "/" + strings.Join(resolved, "/")
-}
-
 func GetMockFileContent(path string) string {
 	pathLower := strings.ToLower(path)
 	if strings.HasSuffix(pathLower, "notes.txt") {
@@ -83,3 +58,25 @@ func GetMockFileContent(path string) string {
 	}
 	return "Erişim reddedildi veya dosya okunamıyor.\r\n"
 }
+
+// windowsCmdHelp is the start of cmd.exe's HELP output.
+const windowsCmdHelp = "For more information on a specific command, type HELP command-name\r\n" +
+	"ASSOC          Displays or modifies file extension associations.\r\n" +
+	"ATTRIB         Displays or changes file attributes.\r\n" +
+	"CD             Displays the name of or changes the current directory.\r\n" +
+	"CHDIR          Displays the name of or changes the current directory.\r\n" +
+	"CLS            Clears the screen.\r\n" +
+	"CMD            Starts a new instance of the Windows command interpreter.\r\n" +
+	"COPY           Copies one or more files to another location.\r\n" +
+	"DATE           Displays or sets the date.\r\n" +
+	"DEL            Deletes one or more files.\r\n" +
+	"DIR            Displays a list of files and subdirectories in a directory.\r\n" +
+	"ECHO           Displays messages, or turns command echoing on or off.\r\n" +
+	"EXIT           Quits the CMD.EXE program (command interpreter).\r\n" +
+	"FIND           Searches for a text string in a file or files.\r\n" +
+	"MKDIR          Creates a directory.\r\n" +
+	"SYSTEMINFO     Displays machine specific properties and configuration.\r\n" +
+	"TASKLIST       Displays all currently running tasks including services.\r\n" +
+	"TYPE           Displays the contents of a text file.\r\n" +
+	"VER            Displays the Windows version.\r\n" +
+	"\r\nFor more information on tools see the command-line reference in the online help.\r\n"

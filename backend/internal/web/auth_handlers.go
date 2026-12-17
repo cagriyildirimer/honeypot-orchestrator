@@ -1,7 +1,6 @@
 package web
 
 import (
-	"net"
 	"net/http"
 	"time"
 )
@@ -24,17 +23,6 @@ type SessionResponse struct {
 	Role          string `json:"role"`
 }
 
-func getClientIP(r *http.Request) string {
-	if ip := r.Header.Get("X-Forwarded-For"); ip != "" {
-		return ip
-	}
-	if ip := r.Header.Get("X-Real-IP"); ip != "" {
-		return ip
-	}
-	host, _, _ := net.SplitHostPort(r.RemoteAddr)
-	return host
-}
-
 func (s *Server) HandleLogin(w http.ResponseWriter, r *http.Request) {
 	clientIP := getClientIP(r)
 	now := time.Now()
@@ -47,7 +35,11 @@ func (s *Server) HandleLogin(w http.ResponseWriter, r *http.Request) {
 			activeAttempts = append(activeAttempts, t)
 		}
 	}
-	s.loginAttempts[clientIP] = activeAttempts
+	if len(activeAttempts) == 0 {
+		delete(s.loginAttempts, clientIP)
+	} else {
+		s.loginAttempts[clientIP] = activeAttempts
+	}
 
 	if len(activeAttempts) >= 5 {
 		s.loginMu.Unlock()
@@ -160,4 +152,24 @@ func (s *Server) HandleSession(w http.ResponseWriter, r *http.Request) {
 		Username:      session.Username,
 		Role:          session.Role,
 	})
+}
+
+// pruneLoginAttempts drops failed-login records older than the lockout window
+// so the map cannot grow without bound.
+func (s *Server) pruneLoginAttempts(now time.Time) {
+	s.loginMu.Lock()
+	defer s.loginMu.Unlock()
+	for ip, attempts := range s.loginAttempts {
+		keep := attempts[:0]
+		for _, t := range attempts {
+			if now.Sub(t) < 5*time.Minute {
+				keep = append(keep, t)
+			}
+		}
+		if len(keep) == 0 {
+			delete(s.loginAttempts, ip)
+		} else {
+			s.loginAttempts[ip] = keep
+		}
+	}
 }
