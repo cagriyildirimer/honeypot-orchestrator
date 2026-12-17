@@ -117,6 +117,14 @@ HONEYPOT_TI_ABUSEIPDB_KEY=abuse_ipdb_api_key_buraya
 HONEYPOT_TI_GREYNOISE_KEY=greynoise_api_key_buraya
 ```
 
+Decoy'ların dinleme adresi için öncelik sırası şöyledir:
+1. Servise özel değişken, ör. `HONEYPOT_SERVICE_SSH_LINUX_HOST`.
+2. `HONEYPOT_HOST`.
+3. `config.yaml` içindeki servis `host` değeri.
+4. `config.yaml` içindeki genel `host` değeri.
+
+Örneğin `HONEYPOT_HOST=127.0.0.1`, `config.yaml` servisleri `0.0.0.0` olarak tanımlasa bile tüm decoy'ları yalnızca yerelde dinletir.
+
 ## ✅ CI
 
 Her push ve PR'da `.github/workflows/ci.yml` çalışır:

@@ -90,3 +90,43 @@ func TestIsWeakPassword(t *testing.T) {
 		t.Fatal("strong password classified as weak")
 	}
 }
+
+func TestServiceHostPrecedence(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	yamlContent := `
+host: "127.0.0.1"
+services:
+  ssh_linux:
+    enabled: true
+    host: "0.0.0.0"
+    port: 2222
+  ftp_linux:
+    enabled: true
+    port: 2121
+`
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+		t.Fatal(err)
+	}
+	load := func() *AppConfig {
+		t.Helper()
+		cfg, err := LoadConfig(configPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cfg
+	}
+	// No environment: the file decides.
+	if cfg := load(); cfg.Services["ssh_linux"].Host != "0.0.0.0" || cfg.Services["ftp_linux"].Host != "127.0.0.1" {
+		t.Fatalf("file only: %+v", cfg.Services)
+	}
+	// HONEYPOT_HOST wins over a per-service host in the file.
+	t.Setenv("HONEYPOT_HOST", "10.0.0.5")
+	if cfg := load(); cfg.Services["ssh_linux"].Host != "10.0.0.5" || cfg.Services["ftp_linux"].Host != "10.0.0.5" {
+		t.Fatalf("HONEYPOT_HOST: %+v", cfg.Services)
+	}
+	// The per-service variable wins over everything.
+	t.Setenv("HONEYPOT_SERVICE_SSH_LINUX_HOST", "127.0.0.1")
+	if cfg := load(); cfg.Services["ssh_linux"].Host != "127.0.0.1" || cfg.Services["ftp_linux"].Host != "10.0.0.5" {
+		t.Fatalf("service env: %+v", cfg.Services)
+	}
+}

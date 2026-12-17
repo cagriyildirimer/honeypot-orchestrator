@@ -1,5 +1,13 @@
 # Honeypot Orchestrator - Memory & Next Steps
 
+## 2026-12-17 — Yapılandırma temizliği
+
+- `HONEYPOT_HOST` artık config.yaml'daki servis `host` değerinin önünde. Öncelik: servis env > HONEYPOT_HOST > servis dosya > genel dosya. Önceden config.yaml her servise 0.0.0.0 yazdığı için HONEYPOT_HOST servislerde etkisizdi.
+- Profillerden kullanılmayan alanlar silindi: HTTPProfile (tamamı), tüm TemplateName alanları, SSH LoginPrompt/PasswordPromptTemplate/DeniedMessage. Panel API'si yalnızca Name/DisplayName/Services kullanıyor.
+- Hostname: geçersiz kılma ayarı yok; banner, persona, SMB ve LLMNR aynı `ubuntu-srv`'yi kullanıyor. Bunu `persona_consistency_test.go` koruyor.
+- Not: HTTP decoy her iki profilde de FortiGate gibi görünüyor (silinen HTTPProfile nginx/IIS diyordu). Bu bilinçli bir karar olabilir, kullanıcıya soruldu.
+- NTLM hash yakalama ve HTTP CVE kural motoru bu oturumda yapılmadı (iki iş de yapılamayacağı için bırakıldı).
+
 ## 2026-12-17 — Telnet IAC + Mirai/BusyBox
 
 - Telnet katmanı (`tcp/telnet_proto.go`):

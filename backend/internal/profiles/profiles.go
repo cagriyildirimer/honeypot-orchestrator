@@ -1,19 +1,12 @@
 package profiles
 
 type TelnetProfile struct {
-	TemplateName        string
 	Banner              string
 	PasswordPrompt      string
 	LoginFailedResponse string
 }
 
-type HTTPProfile struct {
-	TemplateName string
-	ServerHeader string
-}
-
 type FTPProfile struct {
-	TemplateName        string
 	Banner              string
 	UserPromptResponse  string
 	LoginFailedResponse string
@@ -22,15 +15,10 @@ type FTPProfile struct {
 }
 
 type SSHProfile struct {
-	TemplateName           string
-	Banner                 string
-	LoginPrompt            string
-	PasswordPromptTemplate string
-	DeniedMessage          string
+	Banner string
 }
 
 type SMBProfile struct {
-	TemplateName  string
 	Hostname      string
 	Domain        string
 	DNSDomain     string
@@ -53,7 +41,6 @@ type HoneypotProfile struct {
 	DisplayName    string
 	Services       []string
 	Telnet         TelnetProfile
-	HTTP           HTTPProfile
 	FTP            FTPProfile
 	SSH            SSHProfile
 	SMB            SMBProfile
@@ -66,17 +53,11 @@ var Profiles = map[string]*HoneypotProfile{
 		DisplayName: "Empty Profile",
 		Services:    []string{},
 		Telnet: TelnetProfile{
-			TemplateName:        "telnet_empty",
 			Banner:              "",
 			PasswordPrompt:      "",
 			LoginFailedResponse: "",
 		},
-		HTTP: HTTPProfile{
-			TemplateName: "http_empty",
-			ServerHeader: "Honeypot-Orchestrator",
-		},
 		FTP: FTPProfile{
-			TemplateName:        "ftp_empty",
 			Banner:              "",
 			UserPromptResponse:  "",
 			LoginFailedResponse: "",
@@ -84,14 +65,9 @@ var Profiles = map[string]*HoneypotProfile{
 			FallbackResponse:    "",
 		},
 		SSH: SSHProfile{
-			TemplateName:           "ssh_empty",
-			Banner:                 "",
-			LoginPrompt:            "",
-			PasswordPromptTemplate: "{username}",
-			DeniedMessage:          "",
+			Banner: "",
 		},
 		SMB: SMBProfile{
-			TemplateName:  "smb_empty",
 			Hostname:      "WORKGROUP",
 			Domain:        "WORKGROUP",
 			DNSDomain:     "localdomain",
@@ -105,17 +81,11 @@ var Profiles = map[string]*HoneypotProfile{
 		DisplayName: "Linux Server Profile",
 		Services:    []string{"http_linux", "ssh_linux", "ftp_linux", "telnet_linux"},
 		Telnet: TelnetProfile{
-			TemplateName:        "telnet_linux",
 			Banner:              "Ubuntu 22.04.3 LTS\r\nubuntu-srv login: ",
 			PasswordPrompt:      "Password: ",
 			LoginFailedResponse: "\r\nLogin incorrect\r\n",
 		},
-		HTTP: HTTPProfile{
-			TemplateName: "http_linux",
-			ServerHeader: "nginx/1.18.0",
-		},
 		FTP: FTPProfile{
-			TemplateName:        "ftp_linux",
 			Banner:              "220 ProFTPD Server (Ubuntu) [127.0.0.1]\r\n",
 			UserPromptResponse:  "331 Password required\r\n",
 			LoginFailedResponse: "530 Login incorrect\r\n",
@@ -123,14 +93,9 @@ var Profiles = map[string]*HoneypotProfile{
 			FallbackResponse:    "502 Command not implemented\r\n",
 		},
 		SSH: SSHProfile{
-			TemplateName:           "ssh_linux",
-			Banner:                 "SSH-2.0-OpenSSH_8.9p1 Ubuntu-3\r\n",
-			LoginPrompt:            "login as: ",
-			PasswordPromptTemplate: "{username}@localhost's password: ",
-			DeniedMessage:          "Permission denied, please try again.\r\n",
+			Banner: "SSH-2.0-OpenSSH_8.9p1 Ubuntu-3\r\n",
 		},
 		SMB: SMBProfile{
-			TemplateName:  "smb_linux",
 			Hostname:      "ubuntu-srv",
 			Domain:        "WORKGROUP",
 			DNSDomain:     "localdomain",
@@ -147,17 +112,11 @@ var Profiles = map[string]*HoneypotProfile{
 		DisplayName: "Windows Server Profile",
 		Services:    []string{"http_windows", "dns_windows", "netbios_windows", "ldap_windows", "ldaps_windows", "mssql_windows", "rdp_windows", "smb_windows", "llmnr_windows", "nbtnns_windows", "ssh_windows", "rpc_windows", "winrm_windows", "ftp_windows"},
 		Telnet: TelnetProfile{
-			TemplateName:        "telnet_windows",
 			Banner:              "Microsoft Telnet Service\r\nlogin: ",
 			PasswordPrompt:      "Password: ",
 			LoginFailedResponse: "\r\nLogon failure: unknown user name or bad password.\r\n",
 		},
-		HTTP: HTTPProfile{
-			TemplateName: "http_windows",
-			ServerHeader: "Microsoft-IIS/10.0",
-		},
 		FTP: FTPProfile{
-			TemplateName:        "ftp_windows",
 			Banner:              "220 Microsoft FTP Service\r\n",
 			UserPromptResponse:  "331 Password required\r\n",
 			LoginFailedResponse: "530 User cannot log in.\r\n",
@@ -165,14 +124,9 @@ var Profiles = map[string]*HoneypotProfile{
 			FallbackResponse:    "500 Syntax error, command unrecognized.\r\n",
 		},
 		SSH: SSHProfile{
-			TemplateName:           "ssh_windows",
-			Banner:                 "SSH-2.0-OpenSSH_for_Windows_9.5\r\n",
-			LoginPrompt:            "login as: ",
-			PasswordPromptTemplate: "{username}@WIN-SRV2019 password: ",
-			DeniedMessage:          "Permission denied, please try again.\r\n",
+			Banner: "SSH-2.0-OpenSSH_for_Windows_9.5\r\n",
 		},
 		SMB: SMBProfile{
-			TemplateName:  "smb_windows",
 			Hostname:      "WIN-SRV2019",
 			Domain:        "CORP",
 			DNSDomain:     "corp.local",

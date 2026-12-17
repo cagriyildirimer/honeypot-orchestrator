@@ -247,7 +247,15 @@ func LoadConfig(configPath string) (*AppConfig, error) {
 
 	services := make(map[string]ServiceConfig)
 	for name, val := range raw.Services {
-		svcHost := getEnvStr(serviceEnvKey(name, "HOST"), val.Host)
+		// Environment before file, specific before general: a per-service
+		// host in config.yaml must not silently override HONEYPOT_HOST.
+		svcHost := os.Getenv(serviceEnvKey(name, "HOST"))
+		if svcHost == "" {
+			svcHost = os.Getenv("HONEYPOT_HOST")
+		}
+		if svcHost == "" {
+			svcHost = val.Host
+		}
 		if svcHost == "" {
 			svcHost = baseHost
 		}
