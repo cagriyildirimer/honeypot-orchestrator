@@ -64,7 +64,18 @@ SELECT src_ip,
 	COUNT(*) FILTER (WHERE event_type IN ('login_attempt', 'credential_attempt')),
 	COUNT(*) FILTER (WHERE event_type = 'login_success'),
 	COUNT(*) FILTER (WHERE event_type = ANY($2)),
-	COUNT(*) FILTER (WHERE event_type = 'captured_payload')
+	COUNT(*) FILTER (WHERE event_type = 'captured_payload'),
+	-- classifier signals (see classify.go)
+	COUNT(DISTINCT details->>'password') FILTER (WHERE event_type IN ('login_attempt', 'credential_attempt')),
+	COUNT(*) FILTER (WHERE event_type = ANY($2) AND details->>'mode' = 'exec'),
+	COUNT(*) FILTER (WHERE event_type IN ('ssh_command', 'telnet_command') AND COALESCE(details->>'mode', '') = ''),
+	COUNT(*) FILTER (WHERE event_type = 'breadcrumb_used'),
+	COUNT(*) FILTER (WHERE event_type = 'breadcrumb_read'),
+	COALESCE(SUM((details->>'input_keystrokes')::bigint) FILTER (WHERE event_type = 'tty_input_profile'), 0),
+	COALESCE(SUM((details->>'input_bulk')::bigint) FILTER (WHERE event_type = 'tty_input_profile'), 0),
+	percentile_cont(0.5) WITHIN GROUP (ORDER BY (details->>'keystroke_gap_ms')::float8)
+		FILTER (WHERE event_type = 'tty_input_profile' AND details ? 'keystroke_gap_ms'),
+	ARRAY_REMOVE(ARRAY_AGG(DISTINCT details->>'client_version') FILTER (WHERE event_type = 'ssh_client_fingerprint'), NULL)
 FROM events
 WHERE timestamp >= $1 AND src_ip IS NOT NULL AND src_ip <> ''
 	AND service <> ALL('{` + panelServicesSQL + `}')`
@@ -80,13 +91,21 @@ type attackerSummary struct {
 	Logins        int64    `json:"logins"`
 	Commands      int64    `json:"commands"`
 	Payloads      int64    `json:"payloads"`
+	Class         string   `json:"class"`
+	ClassScore    int      `json:"class_score"`
+	ClassReasons  []string `json:"class_reasons"`
+
+	signals attackerSignals
 }
 
 func scanAttackerSummary(row pgx.Row) (attackerSummary, error) {
 	var a attackerSummary
 	var first, last time.Time
 	err := row.Scan(&a.IP, &first, &last, &a.Events, &a.Sessions, &a.Services,
-		&a.LoginAttempts, &a.Logins, &a.Commands, &a.Payloads)
+		&a.LoginAttempts, &a.Logins, &a.Commands, &a.Payloads,
+		&a.signals.DistinctPasswords, &a.signals.ExecCommands, &a.signals.InteractiveCommands,
+		&a.signals.BreadcrumbUsed, &a.signals.BreadcrumbRead,
+		&a.signals.Keystrokes, &a.signals.BulkInputs, &a.signals.KeystrokeGapMs, &a.signals.ClientVersions)
 	a.FirstSeen = first.UTC().Format(attackerTimeFormat)
 	a.LastSeen = last.UTC().Format(attackerTimeFormat)
 	if a.Services == nil {
@@ -143,7 +162,13 @@ func (s *Server) HandleAttackers(w http.ResponseWriter, r *http.Request) {
 		order = attackerSortColumns["last_seen"]
 	}
 
-	args := []interface{}{since, commandEventTypes, limit}
+	classParam := q.Get("class")
+	sqlLimit := limit
+	if classParam != "" && classParam != "all" {
+		// Classes are decided after the query; fetch the whole window.
+		sqlLimit = maxAttackersLimit
+	}
+	args := []interface{}{since, commandEventTypes, sqlLimit}
 	query := attackerAggregateSQL
 	if svc := q.Get("service"); svc != "" {
 		args = append(args, svc)
@@ -171,9 +196,23 @@ func (s *Server) HandleAttackers(w http.ResponseWriter, r *http.Request) {
 		JSONResponse(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
+	rows.Close()
+	if err := s.classify(r.Context(), attackers, since); err != nil {
+		JSONResponse(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	counts := map[string]int{}
+	kept := attackers[:0]
+	for _, a := range attackers {
+		counts[a.Class]++
+		if classFilter(classParam, a.Class) && len(kept) < limit {
+			kept = append(kept, a)
+		}
+	}
 	JSONResponse(w, http.StatusOK, map[string]interface{}{
 		"since":     since.UTC().Format(attackerTimeFormat),
-		"attackers": attackers,
+		"attackers": kept,
+		"classes":   counts,
 	})
 }
 
@@ -257,6 +296,13 @@ func (s *Server) HandleAttacker(w http.ResponseWriter, r *http.Request) {
 		JSONResponse(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
+
+	one := []attackerSummary{summary}
+	if err := s.classify(ctx, one, since); err != nil {
+		JSONResponse(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	summary = one[0]
 
 	sessions, err := s.attackerSessions(ctx, ip, since)
 	if err != nil {

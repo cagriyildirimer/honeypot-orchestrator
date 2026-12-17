@@ -3,6 +3,7 @@ const { useEffect, useState, useRef, useMemo } = React;
 import { DONUT_COLORS, TIMELINE_RANGES, parseEventTime, summarizeRangeLabel, buildSuspiciousOverview, buildRiskModel, timelineRangeConfig, formatTimelineBucketLabel, buildTimelineBuckets, smoothLinePath, buildTimelinePoints, buildTimelineAreaPath, timelineHitBox, usePolling } from '../utils.js';
 import { PageSkeleton, MetricCard, EventDrawer, GeoWorldMap, ThreatIntelPanel } from './Core.js';
 import { ErrorBoundary } from './ErrorBoundary.js';
+import { RealAttackersPanel } from './Attackers.js';
 export function DashboardPage(props) {
   const [payload, setPayload] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -100,6 +101,7 @@ export function DashboardPage(props) {
       h(MetricCard, { label: "Running Services", value: String(runningServices), note: `${runningServices} of ${services.length} listeners online.` }),
       h(MetricCard, { label: "Active Profile", animate: false, value: profile ? window.text(profile.display_name) : "-", note: "Currently applied persona." })
     ),
+    h(RealAttackersPanel, null),
     h(
       "section",
       { className: "panel geo-map-panel" },

@@ -4,7 +4,7 @@ import { MetricCard } from './Core.js';
 import { SessionReplay } from './SessionReplay.js';
 import { tagEvent, summarizeTechniques } from '../lib/mitre.js';
 import { formatClock } from '../lib/terminal.js';
-import { attackerIPFromPath } from '../lib/display.js';
+import { attackerIPFromPath, strongestReason } from '../lib/display.js';
 
 const WINDOWS = [
   { hours: 24, label: "Last 24 hours" },
@@ -12,6 +12,32 @@ const WINDOWS = [
   { hours: 24 * 30, label: "Last 30 days" },
   { hours: 24 * 365, label: "Last year" },
 ];
+
+const CLASSES = [
+  { key: "real", label: "Real attackers (people)" },
+  { key: "all", label: "Everything" },
+  { key: "human", label: "Human" },
+  { key: "likely_human", label: "Likely human" },
+  { key: "unknown", label: "Undecided" },
+  { key: "bot", label: "Bots" },
+  { key: "scanner", label: "Scanners" },
+];
+
+const CLASS_LABELS = {
+  human: "Human",
+  likely_human: "Likely human",
+  unknown: "Undecided",
+  bot: "Bot",
+  scanner: "Scanner",
+};
+
+function ClassChip(props) {
+  const cls = props.cls || "unknown";
+  return h("span", {
+    className: "table-chip class-chip class-" + cls,
+    title: (props.reasons || []).join("\n"),
+  }, CLASS_LABELS[cls] || cls);
+}
 
 const SORTS = [
   { key: "last_seen", label: "Most recent" },
@@ -70,25 +96,27 @@ function TechniqueChips(props) {
 function AttackerList(props) {
   const [hours, setHours] = React.useState(24 * 7);
   const [sort, setSort] = React.useState("last_seen");
+  const [cls, setCls] = React.useState("real");
+  const [classes, setClasses] = React.useState({});
   const [filter, setFilter] = React.useState("");
   const [data, setData] = React.useState(null);
   const [error, setError] = React.useState("");
 
   const load = React.useCallback(async () => {
     try {
-      const d = await window.requestJson(`/api/attackers?hours=${hours}&sort=${sort}&limit=500`);
+      const d = await window.requestJson(`/api/attackers?hours=${hours}&sort=${sort}&limit=500&class=${cls}`);
       setData(d.attackers || []);
+      setClasses(d.classes || {});
       setError("");
     } catch (e) {
       setError(e.message || String(e));
     }
-  }, [hours, sort]);
+  }, [hours, sort, cls]);
 
   React.useEffect(() => { load(); }, [load]);
 
   const rows = (data || []).filter((a) => !filter || a.ip.includes(filter.trim()));
-  const interactive = (data || []).filter((a) => a.commands > 0).length;
-  const loggedIn = (data || []).filter((a) => a.logins > 0).length;
+  const count = (k) => classes[k] || 0;
 
   return h(
     React.Fragment,
@@ -102,9 +130,10 @@ function AttackerList(props) {
     h(
       "section",
       { className: "metric-grid compact-metrics", "aria-label": "Attacker metrics" },
-      h(MetricCard, { label: "Sources", value: String((data || []).length), note: "Distinct IPs in the window." }),
-      h(MetricCard, { label: "Logged In", value: String(loggedIn), note: "Got past a login prompt." }),
-      h(MetricCard, { label: "Ran Commands", value: String(interactive), note: "Typed or sent shell commands." })
+      h(MetricCard, { label: "Real Attackers", value: String(count("human") + count("likely_human")), note: `${count("human")} certain, ${count("likely_human")} likely.` }),
+      h(MetricCard, { label: "Undecided", value: String(count("unknown")), note: "Too little activity to tell." }),
+      h(MetricCard, { label: "Bots", value: String(count("bot")), note: "Sprayers, scripts, worms." }),
+      h(MetricCard, { label: "Scanners", value: String(count("scanner")), note: "Probed without logging in." })
     ),
     h(
       "section",
@@ -115,6 +144,9 @@ function AttackerList(props) {
         h("label", { className: "field-block" }, h("span", null, "Window"),
           h("select", { value: String(hours), onChange: (e) => setHours(Number(e.target.value)) },
             WINDOWS.map((w) => h("option", { key: w.hours, value: String(w.hours) }, w.label)))),
+        h("label", { className: "field-block" }, h("span", null, "Show"),
+          h("select", { value: cls, onChange: (e) => setCls(e.target.value) },
+            CLASSES.map((c) => h("option", { key: c.key, value: c.key }, c.label)))),
         h("label", { className: "field-block" }, h("span", null, "Sort"),
           h("select", { value: sort, onChange: (e) => setSort(e.target.value) },
             SORTS.map((s) => h("option", { key: s.key, value: s.key }, s.label)))),
@@ -133,19 +165,20 @@ function AttackerList(props) {
           "table",
           null,
           h("thead", null, h("tr", null,
-            ["IP", "First seen", "Last seen", "Services", "Sessions", "Login attempts", "Logins", "Commands", "Payloads"].map((c) => h("th", { key: c }, c)))),
+            ["IP", "Class", "First seen", "Last seen", "Services", "Sessions", "Login attempts", "Logins", "Commands", "Payloads"].map((c) => h("th", { key: c }, c)))),
           h(
             "tbody",
             null,
             data === null
-              ? h("tr", null, h("td", { colSpan: 9, className: "empty-row" }, "Loading…"))
+              ? h("tr", null, h("td", { colSpan: 10, className: "empty-row" }, "Loading…"))
               : rows.length === 0
-              ? h("tr", null, h("td", { colSpan: 9, className: "empty-row" }, "No attackers in this window."))
+              ? h("tr", null, h("td", { colSpan: 10, className: "empty-row" }, cls === "real" ? "No real attackers in this window. Bots and scanners are hidden; choose Everything to see them." : "No attackers in this window."))
               : rows.map((a) =>
                   h(
                     "tr",
                     { key: a.ip, className: "clickable-row" + (a.commands > 0 ? " attacker-interactive" : ""), onClick: () => go(`/attackers/${encodeURIComponent(a.ip)}`) },
                     h("td", null, h("strong", { className: "mono" }, a.ip)),
+                    h("td", null, h(ClassChip, { cls: a.class, reasons: a.class_reasons })),
                     h("td", null, fmt(a.first_seen)),
                     h("td", null, fmt(a.last_seen)),
                     h("td", null, a.services.map((s) => h("span", { key: s, className: "table-chip" }, s))),
@@ -279,6 +312,16 @@ function AttackerDetail(props) {
     h(
       "section",
       { className: "panel static-panel" },
+      h("div", { className: "section-heading compact" }, h("div", null, h("h2", null, "Person or bot?"),
+        h("p", null, "Why this source was classified the way it was (score above 0 leans human)."))),
+      h("div", { className: "class-verdict" },
+        h(ClassChip, { cls: a.class, reasons: a.class_reasons }),
+        h("span", { className: "class-score" }, `score ${a.class_score}`),
+        h("ul", null, (a.class_reasons || []).map((r, i) => h("li", { key: i }, r))))
+    ),
+    h(
+      "section",
+      { className: "panel static-panel" },
       h("div", { className: "section-heading compact" }, h("div", null, h("h2", null, "What it did (MITRE ATT&CK)"),
         h("p", null, "Techniques suggested by its actions, in kill-chain order."))),
       techniques.length === 0
@@ -399,4 +442,53 @@ export function AttackersPage(props) {
     return () => window.removeEventListener("popstate", onPop);
   }, []);
   return ip ? h(AttackerDetail, { ...props, ip }) : h(AttackerList, props);
+}
+
+/**
+ * Dashboard panel: the last day's people, with the bot noise counted but
+ * kept out of the way.
+ */
+export function RealAttackersPanel() {
+  const [data, setData] = React.useState(null);
+  const load = React.useCallback(async () => {
+    try {
+      setData(await window.requestJson("/api/attackers?hours=24&class=real&limit=8&sort=last_seen"));
+    } catch (e) {
+      setData({ attackers: [], classes: {}, error: e.message || String(e) });
+    }
+  }, []);
+  React.useEffect(() => {
+    load();
+    const t = setInterval(load, 15000);
+    return () => clearInterval(t);
+  }, [load]);
+
+  const list = (data && data.attackers) || [];
+  const c = (data && data.classes) || {};
+  const noise = (c.bot || 0) + (c.scanner || 0);
+  return h(
+    "section",
+    { className: "panel static-panel real-attackers-panel" },
+    h("div", { className: "section-heading" },
+      h("div", null, h("h2", null, "Real attackers (last 24h)"),
+        h("p", null, `People, not bots. ${noise} bot and scanner sources hidden, ${c.unknown || 0} undecided.`)),
+      h("button", { type: "button", className: "button secondary small", onClick: () => go("/attackers") }, "All attackers →")),
+    data === null
+      ? h("div", { className: "tty-note" }, "Loading…")
+      : list.length === 0
+      ? h("div", { className: "tty-note" }, "No one has worked the decoys by hand in the last 24 hours.")
+      : h("div", { className: "table-shell" }, h("table", null,
+          h("thead", null, h("tr", null, ["IP", "Class", "Last seen", "Services", "Commands", "Why"].map((x) => h("th", { key: x }, x)))),
+          h("tbody", null, list.map((a) => h("tr", {
+            key: a.ip,
+            className: "clickable-row",
+            onClick: () => go(`/attackers/${encodeURIComponent(a.ip)}`),
+          },
+            h("td", null, h("strong", { className: "mono" }, a.ip)),
+            h("td", null, h(ClassChip, { cls: a.class, reasons: a.class_reasons })),
+            h("td", null, fmt(a.last_seen)),
+            h("td", null, a.services.join(", ")),
+            h("td", null, String(a.commands)),
+            h("td", { className: "class-why" }, strongestReason(a.class_reasons)))))))
+  );
 }

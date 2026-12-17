@@ -48,3 +48,18 @@ export function attackerIPFromPath(pathname) {
     return "";
   }
 }
+
+/** The reason that moved the score most (reasons start with "+50 ..."). */
+export function strongestReason(reasons) {
+  let best = "";
+  let bestPts = -1;
+  for (const r of reasons || []) {
+    const m = /^([+-]?\d+)\s/.exec(r);
+    const pts = m ? Math.abs(Number(m[1])) : 0;
+    if (pts > bestPts) {
+      best = r;
+      bestPts = pts;
+    }
+  }
+  return best;
+}

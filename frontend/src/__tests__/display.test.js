@@ -1,7 +1,7 @@
 // Run with: cd frontend && node --test src/__tests__/*.test.js
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { parseCounterValue, geoPointLabel, attackerIPFromPath } from "../lib/display.js";
+import { parseCounterValue, geoPointLabel, attackerIPFromPath, strongestReason } from "../lib/display.js";
 
 test("parseCounterValue animates only plain numbers", () => {
   assert.equal(parseCounterValue(12), 12);
@@ -48,4 +48,10 @@ test("attackerIPFromPath", () => {
   assert.equal(attackerIPFromPath("/attackers/2001%3Adb8%3A%3A1"), "2001:db8::1");
   assert.equal(attackerIPFromPath("/attackers/%E0%A4%A"), "");
   assert.equal(attackerIPFromPath("/attackers/a/b"), "");
+});
+
+test("strongestReason picks the largest score change", () => {
+  assert.equal(strongestReason(["+20 read bait files", "+50 typed key by key", "-25 commands fast"]), "+50 typed key by key");
+  assert.equal(strongestReason(["only probed services"]), "only probed services");
+  assert.equal(strongestReason(undefined), "");
 });

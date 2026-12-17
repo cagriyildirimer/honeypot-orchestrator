@@ -5,6 +5,8 @@ import (
 	"compress/gzip"
 	"encoding/json"
 	"fmt"
+	"math"
+	"sort"
 	"sync"
 	"time"
 
@@ -32,7 +34,17 @@ type TTYRecorder struct {
 	bytesIn   int64
 	bytesOut  int64
 	maxBytes  int
+
+	// Input rhythm, for telling a person from a script: a person on a PTY
+	// sends one key per packet at irregular human intervals; a script
+	// sends whole lines.
+	keystrokes int
+	bulkInputs int
+	lastKey    time.Time
+	keyGaps    []float64 // ms between consecutive keystrokes (< 5 s apart)
 }
+
+const maxKeyGaps = 4096
 
 // NewTTYRecorder starts a recording. localEcho marks protocols where the
 // client echoes typed text itself (line-mode telnet), so a player must show
@@ -61,7 +73,42 @@ func (r *TTYRecorder) Input(p []byte) {
 	r.mu.Lock()
 	r.bytesIn += int64(len(p))
 	r.addLocked("i", string(p))
+	r.noteInputLocked(p)
 	r.mu.Unlock()
+}
+
+func (r *TTYRecorder) noteInputLocked(p []byte) {
+	now := time.Now()
+	isKey := len(p) <= 2 || (p[0] == 0x1b && len(p) <= 8)
+	if !isKey {
+		r.bulkInputs++
+		r.lastKey = time.Time{}
+		return
+	}
+	r.keystrokes++
+	if !r.lastKey.IsZero() {
+		if gap := now.Sub(r.lastKey); gap < 5*time.Second && len(r.keyGaps) < maxKeyGaps {
+			r.keyGaps = append(r.keyGaps, float64(gap.Microseconds())/1000)
+		}
+	}
+	r.lastKey = now
+}
+
+// InputStats reports keystroke-sized and line-sized input chunks and the
+// median gap between keystrokes in ms (-1 with fewer than 5 samples).
+func (r *TTYRecorder) InputStats() (keystrokes, bulk int, medianGapMs float64) {
+	if r == nil {
+		return 0, 0, -1
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	medianGapMs = -1
+	if n := len(r.keyGaps); n >= 5 {
+		g := append([]float64(nil), r.keyGaps...)
+		sort.Float64s(g)
+		medianGapMs = g[n/2]
+	}
+	return r.keystrokes, r.bulkInputs, medianGapMs
 }
 
 // Output records bytes sent to the attacker.
@@ -197,6 +244,22 @@ func (s *BaseTCPService) SaveRecording(sess *Session, rec *TTYRecorder, channel 
 	if rec == nil || sess == nil || rec.BytesIn() == 0 {
 		return
 	}
+	keys, bulk, gap := rec.InputStats()
+	fields := map[string]interface{}{
+		"session_id":       sess.ID,
+		"src_ip":           sess.SrcIP,
+		"src_port":         sess.SrcPort,
+		"channel":          channel,
+		"input_keystrokes": keys,
+		"input_bulk":       bulk,
+		"summary":          fmt.Sprintf("Terminal input: %d keystrokes, %d whole-line sends", keys, bulk),
+	}
+	if gap >= 0 {
+		fields["keystroke_gap_ms"] = math.Round(gap*10) / 10
+		fields["summary"] = fmt.Sprintf("Terminal input: %d keystrokes (median %.0f ms apart), %d whole-line sends", keys, gap, bulk)
+	}
+	s.logEvent("tty_input_profile", fields, false)
+
 	out, err := rec.Finish(sess, s.name, channel, title)
 	if err != nil {
 		return
