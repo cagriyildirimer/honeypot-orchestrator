@@ -1,3 +1,5 @@
+import { clearSensitiveStorage } from './lib/sanitize.js';
+
 let csrfToken = null;
 
 async function requestJson(url, options = {}) {
@@ -38,6 +40,7 @@ async function requestJson(url, options = {}) {
 
   if (!response.ok) {
     if (response.status === 401 && window.location.pathname !== "/login") {
+      clearSensitiveStorage(safeLocalStorage());
       window.location.replace("/login");
       throw new Error("Session expired. Please log in again.");
     }
@@ -199,12 +202,23 @@ function summarizeEvent(event) {
 }
 
 
+function safeLocalStorage() {
+  try {
+    return window.localStorage;
+  } catch (error) {
+    return null;
+  }
+}
+
 async function logoutAndRedirect() {
   try {
     await requestJson("/api/logout", { method: "POST" });
   } catch (error) {
     showToast(error.message, "error");
   } finally {
+    // E-12: do not leave attacker-derived alert data (IPs, summaries) behind
+    // on a shared workstation after logout.
+    clearSensitiveStorage(safeLocalStorage());
     window.location.assign("/login");
   }
 }

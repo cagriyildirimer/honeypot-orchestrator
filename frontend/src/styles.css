@@ -5137,3 +5137,35 @@ input:checked + .toggle-slider:before {
   color: var(--muted);
   font-size: 14px;
 }
+
+/* ErrorBoundary fallback card (E-02) */
+.error-boundary-card {
+  margin: 18px 0;
+  border-color: var(--neon-red, #e31a1a);
+}
+
+.error-boundary-card h2 {
+  margin: 0 0 8px;
+}
+
+.error-boundary-message {
+  margin: 12px 0;
+  padding: 10px 12px;
+  max-height: 160px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  border-radius: 10px;
+  background: rgba(0, 0, 0, 0.25);
+  font-size: 12px;
+}
+
+.error-boundary-actions {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.error-boundary-panel {
+  margin: 0;
+}

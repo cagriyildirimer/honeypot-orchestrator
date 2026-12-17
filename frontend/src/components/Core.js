@@ -1,6 +1,7 @@
 const h = React.createElement;
 const { useEffect, useState, useRef, useMemo } = React;
 import { NAV_ITEMS, SETTINGS_ITEMS, isSettingsPage, APPEARANCE_THEMES } from '../utils.js';
+import { parseCounterValue, geoPointLabel } from '../lib/display.js';
 export function Skeleton(props) {
   return h("div", { 
     className: `skeleton ${props.className || ""}`, 
@@ -43,17 +44,21 @@ export function NavLink(props) {
 }
 
 export function AnimatedCounter(props) {
-  const value = typeof props.value === "string" ? parseInt(props.value, 10) : props.value;
-  if (isNaN(value)) return h("strong", null, props.value);
-
+  // Hooks are always called in the same order (rules of hooks); the numeric
+  // check only decides what is rendered and whether the effect animates.
+  const numeric = props.animate === false ? null : parseCounterValue(props.value);
   const [count, setCount] = useState(0);
   const countRef = useRef(0);
 
   useEffect(() => {
+    if (numeric === null) return undefined;
     let animId;
     const start = countRef.current;
-    const end = value;
-    if (start === end) return;
+    const end = numeric;
+    if (start === end) {
+      setCount(end);
+      return undefined;
+    }
     
     const duration = 1000;
     let startTimestamp = null;
@@ -78,8 +83,13 @@ export function AnimatedCounter(props) {
     return () => {
       if (animId) window.cancelAnimationFrame(animId);
     };
-  }, [value]);
+  }, [numeric]);
 
+  if (numeric === null) {
+    const raw = props.value;
+    const shown = raw === null || raw === undefined || raw === "" ? "-" : (typeof raw === "object" ? JSON.stringify(raw) : String(raw));
+    return h("strong", { title: shown }, shown);
+  }
   return h("strong", null, count.toString());
 }
 
@@ -88,7 +98,7 @@ export function MetricCard(props) {
     "article",
     { className: "metric-card" },
     h("span", null, props.label),
-    h(AnimatedCounter, { value: props.value }),
+    h(AnimatedCounter, { value: props.value, animate: props.animate }),
     h("small", null, props.note)
   );
 }
@@ -629,7 +639,11 @@ export function GeoWorldMap(props) {
       lng: Number(m.lon) || 0,
       size: Math.max(0.1, Math.min(1.0, (Number(m.count) || 1) / 10)),
       color: '#e31a1a',
-      name: `${m.city ? m.city + ', ' : ''}${m.country || 'Unknown'} (${m.count || 0} events - IP: ${m.ip})`
+      // Raw (unescaped) values; escaping happens in pointLabel below.
+      city: m.city,
+      country: m.country,
+      count: m.count,
+      ip: m.ip,
     }));
 
     try {
@@ -637,7 +651,9 @@ export function GeoWorldMap(props) {
         .pointAltitude(d => d.size * 0.1)
         .pointColor('color')
         .pointRadius(d => d.size * 2)
-        .pointLabel('name');
+        // globe.gl inserts string labels via innerHTML: every dynamic value
+        // (GeoIP city/country from an external service, IP, count) must be escaped.
+        .pointLabel(d => geoPointLabel(d));
     } catch (err) {
       console.warn("Globe points update error:", err);
     }

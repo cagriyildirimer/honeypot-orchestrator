@@ -2,6 +2,7 @@ const h = React.createElement;
 const { useEffect, useState, useRef, useMemo } = React;
 import { pathToPage } from '../utils.js';
 import { PageSkeleton, AppLayout } from './Core.js';
+import { ErrorBoundary } from './ErrorBoundary.js';
 import { DashboardPage } from './Dashboard.js';
 import { AnalyzePage } from './Analyze.js';
 import { LiveActivityPage } from './Live.js';
@@ -101,5 +102,11 @@ export function App() {
     pageNode = h(SiemSettingsPage, { session, onLogout: handleLogout, navigateClick });
   }
 
-  return h(AppLayout, { page, session, onLogout: handleLogout, navigateClick }, pageNode);
+  // Page-level boundary: a crash in one page shows an error card inside the
+  // layout (navigation stays usable). Navigating to another page resets it.
+  return h(
+    AppLayout,
+    { page, session, onLogout: handleLogout, navigateClick },
+    h(ErrorBoundary, { scope: "page", resetKey: page }, pageNode)
+  );
 }
